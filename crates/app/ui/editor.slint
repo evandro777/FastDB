@@ -1,0 +1,263 @@
+// The text surface. Rust owns the text, the caret and the selection (crates/core/src/editor.rs); this file only draws
+// what Rust hands over and forwards keys and mouse. It draws the visual rows in view as colored `Text` items, the
+// selection as rectangles behind them, and the caret on top, so a key costs the same in a 10-line note and a
+// 10 000-line file: Slint never lays out the whole text.
+// Needs a monospace font: a column is `char-width` wide everywhere, which is how a click becomes a row and a column.
+import { Palette } from "std-widgets.slint";
+import { Family } from "family.slint";
+
+// One run of one visual row: `row` counts from the top of the file, `col` from the left edge of the text.
+export struct Span { row: int, col: int, text: string, role: int }
+// The selected columns of one visual row.
+export struct SelRect { row: int, col: int, len: int }
+export struct CompletionItem { name: string, category: string }
+
+// The colors of the highlight roles (the `Role` enum in crates/core). Literal on purpose: they label code, not status,
+// so they are data like a chart's series, and each has a light and a dark value that reads on the window background.
+export global Syntax {
+    public pure function color(role: int) -> color {
+        if role == 1 { return Family.dark ? #8a8f98 : #6b7079; }
+        if role == 4 { return Family.dark ? #9fcf86 : #3d7a22; }
+        if role == 6 { return Family.dark ? #e0a35c : #a35b12; }
+        if role == 7 { return Family.dark ? #c49bf2 : #6f3fc0; }
+        return Palette.foreground;
+    }
+}
+
+export component Editor inherits Rectangle {
+    // The measuring probes below are huge (one is a character at 1000x the font size). Without explicit hints the
+    // editor would report their natural size to the layout it sits in and grow to thousands of pixels.
+    preferred-width: 0px;
+    preferred-height: 0px;
+    min-width: 0px;
+    min-height: 0px;
+    in property <[Span]> spans;
+    in property <[SelRect]> selection;
+    // The find bar is open, and its other matches in view (the current one is the selection).
+    in property <bool> finding;
+    in property <[SelRect]> matches;
+    // Rust's count of visual rows.
+    in property <int> total-rows: 1;
+    in property <int> caret-row: 0;
+    in property <int> caret-col: 0;
+    in property <length> font-size: 14px;
+    in property <string> font-family: "DejaVu Sans Mono";
+    in property <[CompletionItem]> suggestions;
+    in property <bool> suggestions-open: false;
+    in property <int> suggestion-index: 0;
+    // Measured from 100 characters, so a column is exact to a hundredth of a pixel.
+    out property <length> char-width: probe.preferred-width / 100;
+    // Slint reports a height rounded up to whole pixels, so one line is measured at 1000x the font size.
+    out property <length> line-height: tall-probe.preferred-height / 1000;
+    // Until the font is measured a column has no width: wrap at 80 rather than dividing by zero.
+    out property <int> cols: root.char-width <= 0px ? 80 : max(1, Math.floor((flick.width - 2 * root.pad) / root.char-width));
+    out property <int> first-row: max(0, Math.floor(-flick.content-y / root.line-height));
+    out property <int> visible-rows: Math.ceil(flick.height / root.line-height) + 1;
+    // The scroll position, kept per tab by Rust (a tab comes back as it was left).
+    out property <length> scroll: flick.content-y;
+    public function scroll-to(y: length) { flick.content-y = y; }
+    // A key that is not text. Rust answers true when it used it; a false lets the key through (a letter reaches `typed`).
+    callback key(string, bool, bool, bool) -> bool;
+    // Text typed or pasted: it arrives through the hidden input so dead keys and input methods work.
+    callback typed(string);
+    // kind 0 press, 1 move with the button down, 2 release.
+    callback mouse(int, int, int, bool);
+    // The width, the scroll position or the font changed: the rows in view are different.
+    callback layout-changed();
+    // The "Format SQL" menu item.
+    callback format-sql();
+    callback completion-choose(int);
+    public function focus-editor() { sink.focus(); }
+    public function paste() { sink.paste(); }
+    // Puts `t` on the clipboard through the hidden input, which owns the platform's clipboard code.
+    public function copy-text(t: string) {
+        sink.text = t;
+        sink.select-all();
+        sink.copy();
+        sink.text = "";
+    }
+    // Scrolls so the caret is in view. Called after what the person does, not after every layout: it would fight the wheel.
+    public function reveal() {
+        if root.caret-y < -flick.content-y {
+            flick.content-y = -root.caret-y;
+        } else if root.caret-y + root.line-height + 2 * root.pad > -flick.content-y + flick.height {
+            flick.content-y = flick.height - root.caret-y - root.line-height - 2 * root.pad;
+        }
+    }
+    private property <length> pad: 8px;
+    private property <length> caret-x: root.caret-col * root.char-width;
+    private property <length> caret-y: root.caret-row * root.line-height;
+    private property <bool> blink: true;
+    changed cols => { root.layout-changed(); }
+    changed first-row => { root.layout-changed(); }
+    changed visible-rows => { root.layout-changed(); }
+    changed char-width => { root.layout-changed(); }
+    // A caret that has just moved is shown, so it never vanishes under the eye.
+    changed caret-row => { root.blink = true; }
+    changed caret-col => { root.blink = true; }
+
+    pure function row-at(y: length) -> int { return max(0, Math.floor((y - root.pad) / root.line-height)); }
+    pure function col-at(x: length) -> int { return max(0, Math.round((x - root.pad) / root.char-width)); }
+
+    // The probes only measure. Zero size, or the window would grow to their natural size.
+    probe := Text {
+        visible: false;
+        width: 0px;
+        height: 0px;
+        font-family: root.font-family;
+        font-size: root.font-size;
+        text: "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+    }
+    tall-probe := Text {
+        visible: false;
+        width: 0px;
+        height: 0px;
+        font-family: root.font-family;
+        font-size: root.font-size * 1000;
+        text: "0";
+    }
+    Timer {
+        interval: 530ms;
+        running: sink.has-focus;
+        triggered => { root.blink = !root.blink; }
+    }
+    flick := Flickable {
+        // The wheel scrolls; a drag selects text, so it must not move the view.
+        interactive: false;
+        content-height: max(self.height, 2 * root.pad + root.total-rows * root.line-height);
+        content-width: self.width;
+
+        for m in root.matches: Rectangle {
+            visible: root.finding;
+            x: root.pad + m.col * root.char-width;
+            y: root.pad + m.row * root.line-height;
+            width: m.len * root.char-width;
+            height: root.line-height;
+            background: Palette.selection-background.with-alpha(0.25);
+        }
+        for s in root.selection: Rectangle {
+            x: root.pad + s.col * root.char-width;
+            y: root.pad + s.row * root.line-height;
+            width: s.len * root.char-width;
+            height: root.line-height;
+            background: Palette.selection-background.with-alpha(0.4);
+            // While finding, the match is framed: the faint fill alone is easy to miss.
+            border-width: root.finding ? 1px : 0px;
+            border-color: Palette.accent-background;
+        }
+        for s in root.spans: Text {
+            x: root.pad + s.col * root.char-width;
+            y: root.pad + s.row * root.line-height;
+            text: s.text;
+            color: Syntax.color(s.role);
+            font-family: root.font-family;
+            font-size: root.font-size;
+            wrap: no-wrap;
+        }
+        Rectangle {
+            visible: sink.has-focus && root.blink;
+            x: root.pad + root.caret-x;
+            y: root.pad + root.caret-y;
+            width: 2px;
+            height: root.line-height;
+            background: Palette.foreground;
+        }
+        TouchArea {
+            width: flick.content-width;
+            height: flick.content-height;
+            mouse-cursor: text;
+            pointer-event(e) => {
+                if e.button != PointerEventButton.left { return; }
+                if e.kind == PointerEventKind.down {
+                    sink.focus();
+                    root.mouse(0, root.row-at(self.mouse-y), root.col-at(self.mouse-x), e.modifiers.shift);
+                } else if e.kind == PointerEventKind.up {
+                    root.mouse(2, root.row-at(self.mouse-y), root.col-at(self.mouse-x), false);
+                }
+            }
+            moved => {
+                if self.pressed {
+                    root.mouse(1, root.row-at(self.mouse-y), root.col-at(self.mouse-x), false);
+                }
+            }
+        }
+        // After the TouchArea so it is above it: it takes only the right button, and left clicks still reach the TouchArea.
+        editor-menu := ContextMenuArea {
+            Menu {
+                MenuItem { title: @tr("Format SQL"); activated => { root.format-sql(); } }
+            }
+        }
+        // Receives what is typed. It sits at the caret so an input method opens its window there, is invisible, and is
+        // emptied after every edit: the text lives in Rust.
+        sink := TextInput {
+            x: root.pad + root.caret-x;
+            y: root.pad + root.caret-y;
+            width: 1px;
+            height: root.line-height;
+            opacity: 0;
+            // A single-line input drops the newlines of a pasted text, which flattened every multi-line paste.
+            single-line: false;
+            wrap: no-wrap;
+            font-family: root.font-family;
+            font-size: root.font-size;
+            key-pressed(event) => {
+                if event.text == Key.Menu {
+                    editor-menu.show({ x: root.pad + root.caret-x, y: root.pad + root.caret-y + root.line-height });
+                    return accept;
+                }
+                if root.key(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt) {
+                    return accept;
+                }
+                return reject;
+            }
+            edited => {
+                if self.text != "" {
+                    root.typed(self.text);
+                    self.text = "";
+                }
+            }
+        }
+    }
+    if root.suggestions-open: Rectangle {
+        private property <length> popup-height: root.suggestions.length == 0 ? 30px : min(196px, root.suggestions.length * 26px + 2px);
+        width: min(236px, max(80px, root.width - 16px));
+        x: min(max(8px, root.pad + root.caret-x), max(8px, root.width - self.width - 8px));
+        y: root.pad + root.caret-y + flick.content-y + self.popup-height + root.line-height > root.height - 8px
+            ? max(8px, root.pad + root.caret-y + flick.content-y - self.popup-height)
+            : max(8px, root.pad + root.caret-y + flick.content-y + root.line-height);
+        height: self.popup-height;
+        background: Palette.background;
+        border-color: Palette.border;
+        border-width: 1px;
+        clip: true;
+        if root.suggestions.length == 0: Text {
+            x: 8px;
+            y: 0px;
+            width: parent.width - 16px;
+            height: parent.height;
+            text: @tr("No suggestions");
+            color: Palette.foreground.with-alpha(0.7);
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        for item[i] in root.suggestions: Rectangle {
+            x: 1px;
+            y: 1px + i * 26px;
+            width: parent.width - 2px;
+            height: 26px;
+            background: i == root.suggestion-index ? Palette.selection-background : Palette.background;
+            TouchArea {
+                width: parent.width;
+                height: parent.height;
+                pointer-event(e) => { if e.kind == PointerEventKind.down { root.completion-choose(i); } }
+            }
+            HorizontalLayout {
+                padding-left: 7px;
+                padding-right: 7px;
+                spacing: 8px;
+                Text { text: item.name; color: Palette.foreground; font-family: root.font-family; font-size: 13px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                Text { text: item.category; color: Palette.foreground.with-alpha(0.65); font-size: 11px; vertical-alignment: center; }
+            }
+        }
+    }
+}

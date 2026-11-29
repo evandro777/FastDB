@@ -1,0 +1,98 @@
+import { Button, LineEdit, Palette } from "std-widgets.slint";
+import { Family } from "family.slint";
+import { CloseButton, SearchBox, StepButton } from "controls.slint";
+
+// Ctrl+F / Ctrl+H: a strip above the SQL text (from FastEdit). Typing selects the next match, Enter goes to the next,
+// Shift+Enter to the previous, Esc closes (taken in `app_key`). With `replacing`, a second row writes over matches.
+export component FindBar inherits Rectangle {
+    in property <bool> replacing;
+    in property <bool> missing;
+    in property <int> index;
+    in property <int> total;
+    in property <int> focus-seq;
+    // What the box starts with: the selection, when there was one on a single line.
+    in property <string> seed;
+    changed focus-seq => {
+        search.focus();
+        search.select-all();
+    }
+    callback query-changed(string);
+    callback step(bool);
+    callback replace(string);
+    callback replace-all(string);
+    callback dismiss();
+    private property <string> with;
+    height: root.replacing ? 84px : 44px;
+    background: Palette.background;
+    init => {
+        search.text = root.seed;
+        search.focus();
+        search.select-all();
+    }
+    // A button takes the keyboard: hand it back, so Enter and Esc keep working.
+    function step-and-return(forward: bool) {
+        root.step(forward);
+        search.focus();
+    }
+
+    TouchArea { }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Palette.border; }
+    VerticalLayout {
+        padding: 6px;
+        padding-left: 12px;
+        spacing: 8px;
+        HorizontalLayout {
+            height: Family.control-height;
+            spacing: 8px;
+            search := SearchBox {
+                max-width: 420px;
+                // Takes the free width first; the spacer before the × only gets what is left past 420 px.
+                horizontal-stretch: 100;
+                placeholder: @tr("Find in this query");
+                edited(text) => { root.query-changed(text); }
+                accepted => { root.step(true); }
+                key(event) => {
+                    if event.text == Key.Return && event.modifiers.shift {
+                        root.step(false);
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            Text {
+                text: root.total > 0 ? @tr("{} of {}", root.index, root.total) : root.missing ? @tr("No match") : "";
+                color: Family.muted;
+                font-size: Family.caption;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                StepButton { up: true; label: @tr("Previous match"); clicked => { root.step-and-return(false); } }
+            }
+            VerticalLayout {
+                alignment: center;
+                StepButton { label: @tr("Next match"); clicked => { root.step-and-return(true); } }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                CloseButton { label: @tr("Close"); clicked => { root.dismiss(); } }
+            }
+        }
+        if root.replacing: HorizontalLayout {
+            height: Family.control-height;
+            spacing: 8px;
+            LineEdit {
+                max-width: 420px;
+                horizontal-stretch: 100;
+                placeholder-text: @tr("Replace with");
+                accessible-label: @tr("Replace with");
+                text <=> root.with;
+                accepted => { root.replace(root.with); }
+            }
+            Button { text: @tr("Replace"); clicked => { root.replace(root.with); } }
+            Button { text: @tr("Replace all"); clicked => { root.replace-all(root.with); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+}

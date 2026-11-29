@@ -1,0 +1,295 @@
+// The result grid. It is not Fluent's StandardTableView: that cannot mark a changed cell, an added row or a deleted
+// one, and what is pending has to be unmissable because Apply is where a mistake costs data. Each mark has a glyph as
+// well as a color (• changed, + added, − deleted), so color is never the only sign.
+// A ListView builds only the rows in view, and Rust hands the rows over through a model that makes each one on demand.
+import { Palette, ListView, LineEdit } from "std-widgets.slint";
+import { Family } from "family.slint";
+
+// locked: a binary column, shown as text, that must not be edited. x: where the column starts in a row, gutter included
+// (Rust sums it, Slint cannot sum an array), so the keyboard can scroll a column into view.
+export struct GridColumn { name: string, width: length, right: bool, locked: bool, x: length }
+export struct GridCell { text: string, null: bool, changed: bool }
+// marker: 0 untouched, 1 added, 2 deleted, 3 has changed cells.
+export struct GridRow { cells: [GridCell], marker: int }
+
+export component Grid inherits Rectangle {
+    in property <[GridColumn]> columns;
+    in property <[GridRow]> rows;
+    // The width of every column plus the gutter, summed by Rust (Slint cannot sum an array).
+    in property <length> content-width;
+    // A result of one table with a primary key can be edited; anything else is read-only.
+    in property <bool> editable;
+    // Scrolls to `reveal-row` whenever `reveal-seq` changes.
+    in property <int> reveal-row;
+    in property <int> reveal-seq;
+    changed reveal-seq => { list.ensure-row-visible(root.reveal-row, ScrollBehavior.instant); }
+    callback cell-edited(int, int, string);
+    // What the open cell editor holds, and that it closed: Rust keeps it as a change if the grid is left first.
+    callback cell-typing(int, int, string);
+    callback cell-typing-done();
+    // Rust's number for the result shown. An editor opened under another one is not this grid's.
+    in property <int> grid-key;
+    callback set-null(int, int);
+    callback delete-row(int);
+    callback copy-cell(int, int);
+    // Rust answers true when it took the cell to the big editor window (long or multi-line text), false to edit in place.
+    callback edit-start(int, int) -> bool;
+
+    out property <length> gutter: 48px;
+    property <length> row-height: 26px;
+    // The cell being edited, and the one last picked (the context menu works on it).
+    property <int> edit-row: -1;
+    property <int> edit-col: -1;
+    property <int> pick-row: -1;
+    property <int> pick-col: -1;
+    property <int> menu-request;
+    property <int> edit-key;
+    // Kept here, not in the editor: a row scrolled out of view destroys its editor.
+    property <string> edit-text;
+    // Set only when the person typed: a NULL cell opens as an empty box, and leaving it alone must not turn the NULL
+    // into an empty string.
+    property <bool> edit-touched;
+    function begin-edit(r: int, c: int) {
+        if !root.edit-start(r, c) {
+            root.edit-touched = false;
+            root.edit-key = root.grid-key;
+            root.edit-row = r;
+            root.edit-col = c;
+        }
+    }
+    public function stop-editing() {
+        root.edit-row = -1;
+        root.edit-col = -1;
+        root.edit-touched = false;
+        root.cell-typing-done();
+    }
+    // Another result: the picked cell and the editor belonged to the one before.
+    changed grid-key => {
+        root.stop-editing();
+        root.pick-row = -1;
+        root.pick-col = -1;
+    }
+    clip: true;
+
+    // Rows a Page Up or Page Down moves: a screenful less one, so the last row stays in view as a landmark.
+    property <int> page-rows: max(1, Math.floor((root.height - root.row-height - 2px) / root.row-height) - 1);
+    // Moves the picked cell and scrolls it into view, both ways.
+    function pick(row: int, col: int) {
+        if root.rows.length == 0 || root.columns.length == 0 { return; }
+        root.pick-row = clamp(row, 0, root.rows.length - 1);
+        root.pick-col = clamp(col, 0, root.columns.length - 1);
+        list.ensure-row-visible(root.pick-row, ScrollBehavior.instant);
+        if root.columns[root.pick-col].x < -list.content-x + root.gutter {
+            list.content-x = root.gutter - root.columns[root.pick-col].x;
+        } else if root.columns[root.pick-col].x + root.columns[root.pick-col].width > -list.content-x + root.width {
+            list.content-x = root.width - root.columns[root.pick-col].x - root.columns[root.pick-col].width;
+        }
+    }
+    function start-edit() {
+        if root.editable && root.pick-row >= 0 && root.rows[root.pick-row].marker != 2 && !root.columns[root.pick-col].locked {
+            root.begin-edit(root.pick-row, root.pick-col);
+        }
+    }
+    // The grid takes the keyboard once a cell is clicked. It has no size: a FocusScope gets keys by being focused, not by
+    // covering anything. While a cell is being edited the LineEdit has the focus, so none of this runs.
+    gridkeys := FocusScope {
+        width: 0px;
+        height: 0px;
+        key-pressed(event) => {
+            if event.text == Key.Menu && root.rows.length > 0 && root.columns.length > 0 {
+                if root.pick-row < 0 { root.pick(0, 0); }
+                root.menu-request += 1;
+                return accept;
+            }
+            // Nothing is picked yet: the first arrow lands on the first cell.
+            if event.text == Key.UpArrow || event.text == Key.DownArrow || event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                if root.pick-row < 0 { root.pick(0, 0); return accept; }
+            }
+            if event.text == Key.UpArrow { root.pick(root.pick-row - 1, root.pick-col); return accept; }
+            if event.text == Key.DownArrow { root.pick(root.pick-row + 1, root.pick-col); return accept; }
+            if event.text == Key.LeftArrow { root.pick(root.pick-row, root.pick-col - 1); return accept; }
+            if event.text == Key.RightArrow { root.pick(root.pick-row, root.pick-col + 1); return accept; }
+            if event.text == Key.PageUp { root.pick(root.pick-row - root.page-rows, root.pick-col); return accept; }
+            if event.text == Key.PageDown { root.pick(root.pick-row + root.page-rows, root.pick-col); return accept; }
+            // Ctrl+Home and Ctrl+End: the first and the last row. Without Ctrl: the first and the last column.
+            if event.text == Key.Home {
+                if event.modifiers.control { root.pick(0, max(root.pick-col, 0)); } else { root.pick(max(root.pick-row, 0), 0); }
+                return accept;
+            }
+            if event.text == Key.End {
+                if event.modifiers.control { root.pick(root.rows.length - 1, max(root.pick-col, 0)); }
+                else { root.pick(max(root.pick-row, 0), root.columns.length - 1); }
+                return accept;
+            }
+            if event.text == Key.F2 || event.text == Key.Return { root.start-edit(); return accept; }
+            // Same rules as the "Delete row" menu item; the row is only marked, nothing is written until Apply.
+            if event.text == Key.Delete && root.editable && root.pick-row >= 0 && root.rows[root.pick-row].marker != 2 {
+                root.delete-row(root.pick-row);
+                return accept;
+            }
+            if event.text == "c" && event.modifiers.control && root.pick-row >= 0 {
+                root.copy-cell(root.pick-row, root.pick-col);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    // The header sits outside the list and follows its horizontal scroll.
+    Rectangle {
+        y: 0px;
+        height: root.row-height + 2px;
+        clip: true;
+        background: Palette.alternate-background;
+        Rectangle { y: parent.height - 1px; height: 1px; background: Palette.border; }
+        HorizontalLayout {
+            x: list.content-x;
+            width: max(root.content-width, root.width);
+            Rectangle { width: root.gutter; }
+            for col in root.columns: Rectangle {
+                width: col.width;
+                Rectangle { x: parent.width - 1px; width: 1px; background: Palette.border.with-alpha(0.6); }
+                Text {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    text: col.name;
+                    font-weight: Family.section-weight;
+                    font-size: Family.body;
+                    horizontal-alignment: col.right ? right : left;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+
+    list := ListView {
+        y: root.row-height + 2px;
+        height: parent.height - self.y;
+        for row[i] in root.rows: Rectangle {
+            height: root.row-height;
+            width: max(root.content-width, root.width);
+            background: row.marker == 2 ? Family.danger.with-alpha(0.12)
+                : row.marker == 1 ? Family.success.with-alpha(0.12)
+                : mod(i, 2) == 1 ? Palette.foreground.with-alpha(0.03) : transparent;
+            HorizontalLayout {
+                Rectangle {
+                    width: root.gutter;
+                    Text {
+                        x: 0px;
+                        width: parent.width - 8px;
+                        text: row.marker == 1 ? "+" : row.marker == 2 ? "\u{2212}" : row.marker == 3 ? "\u{2022}" : "\{i + 1}";
+                        color: row.marker == 1 ? Family.success : row.marker == 2 ? Family.danger : row.marker == 3 ? Family.warning : Family.muted;
+                        font-size: row.marker == 0 ? Family.caption : Family.title;
+                        font-weight: row.marker == 0 ? 400 : Family.section-weight;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+                for cell[c] in row.cells: Rectangle {
+                    width: root.columns[c].width;
+                    background: root.pick-row == i && root.pick-col == c ? Palette.foreground.with-alpha(0.08) : transparent;
+                    // The picked cell is outlined while the grid has the keyboard, so arrow keys show where they are.
+                    border-width: root.pick-row == i && root.pick-col == c && gridkeys.has-focus ? 2px : 0px;
+                    border-color: Palette.accent-background;
+                    // x and y are explicit: a child with none is centered in its parent.
+                    if cell.changed: Rectangle { x: 0px; y: 0px; width: 3px; background: Family.warning; }
+                    Text {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        text: cell.null ? "NULL" : cell.text;
+                        color: cell.null ? Family.muted : Palette.foreground;
+                        font-italic: cell.null;
+                        font-size: Family.body;
+                        horizontal-alignment: root.columns[c].right ? right : left;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    TouchArea {
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.down {
+                                root.pick-row = i;
+                                root.pick-col = c;
+                                gridkeys.focus();
+                            }
+                        }
+                        double-clicked => {
+                            if root.editable && row.marker != 2 && !root.columns[c].locked {
+                                root.begin-edit(i, c);
+                            }
+                        }
+                    }
+                    cell_menu := ContextMenuArea {
+                        property <int> request: root.menu-request;
+                        changed request => {
+                            if root.pick-row == i && root.pick-col == c {
+                                cell_menu.show({ x: 0px, y: root.row-height });
+                            }
+                        }
+                        Menu {
+                            MenuItem { title: @tr("Copy value"); activated => { root.copy-cell(i, c); } }
+                            MenuItem {
+                                title: @tr("Edit");
+                                enabled: root.editable && row.marker != 2 && !root.columns[c].locked;
+                                activated => { root.begin-edit(i, c); }
+                            }
+                            MenuItem {
+                                title: @tr("Set to NULL");
+                                enabled: root.editable && row.marker != 2 && !root.columns[c].locked;
+                                activated => { root.set-null(i, c); }
+                            }
+                            MenuSeparator { }
+                            MenuItem {
+                                title: @tr("Delete row");
+                                enabled: root.editable && row.marker != 2;
+                                activated => { root.delete-row(i); }
+                            }
+                        }
+                    }
+                    if root.edit-row == i && root.edit-col == c && root.edit-key == root.grid-key: editor := LineEdit {
+                        width: parent.width;
+                        height: parent.height;
+                        text: root.edit-touched ? root.edit-text : cell.null ? "" : cell.text;
+                        property <bool> cancelled: false;
+                        init => { self.focus(); self.select-all(); }
+                        edited(t) => {
+                            root.edit-text = t;
+                            root.edit-touched = true;
+                            root.cell-typing(i, c, t);
+                        }
+                        accepted(t) => {
+                            if root.edit-touched { root.cell-edited(i, c, t); }
+                            root.stop-editing();
+                            gridkeys.focus();
+                        }
+                        // Leaving the cell keeps what was typed; only Esc throws it away.
+                        changed has-focus => {
+                            if !self.has-focus && !self.cancelled && root.edit-row == i && root.edit-col == c && root.edit-key == root.grid-key {
+                                if root.edit-touched { root.cell-edited(i, c, self.text); }
+                                root.stop-editing();
+                                gridkeys.focus();
+                            }
+                        }
+                        key-pressed(event) => {
+                            if event.text == Key.Escape {
+                                self.cancelled = true;
+                                root.stop-editing();
+                                gridkeys.focus();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                }
+            }
+            // The strike through a deleted row.
+            if row.marker == 2: Rectangle {
+                y: (parent.height - 1px) / 2;
+                x: root.gutter;
+                width: parent.width - root.gutter;
+                height: 1px;
+                background: Family.danger.with-alpha(0.7);
+            }
+        }
+    }
+}

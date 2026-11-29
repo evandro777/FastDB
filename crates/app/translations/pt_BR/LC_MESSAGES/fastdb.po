@@ -1,0 +1,632 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: pt_BR\n"
+
+msgctxt "Tr"
+msgid "1 row"
+msgstr "1 linha"
+
+msgctxt "Tr"
+msgid "{} rows"
+msgstr "{} linhas"
+
+msgctxt "Tr"
+msgid "1 row affected"
+msgstr "1 linha afetada"
+
+msgctxt "Tr"
+msgid "{} rows affected"
+msgstr "{} linhas afetadas"
+
+msgctxt "Tr"
+msgid "1 statement"
+msgstr "1 comando"
+
+msgctxt "Tr"
+msgid "{} statements"
+msgstr "{} comandos"
+
+msgctxt "Tr"
+msgid "1 pending change"
+msgstr "1 alteração pendente"
+
+msgctxt "Tr"
+msgid "{} pending changes"
+msgstr "{} alterações pendentes"
+
+msgctxt "Tr"
+msgid "Only the first {} rows are shown."
+msgstr "Só as primeiras {} linhas são mostradas."
+
+msgctxt "Tr"
+msgid "{} ms"
+msgstr "{} ms"
+
+msgctxt "Tr"
+msgid "{} s"
+msgstr "{} s"
+
+msgctxt "Tr"
+msgid "Query {}"
+msgstr "Consulta {}"
+
+msgctxt "Tr"
+msgid "Query"
+msgstr "Consulta"
+
+msgctxt "Tr"
+msgid "Stopped."
+msgstr "Interrompido."
+
+msgctxt "Tr"
+msgid "Running…"
+msgstr "Executando…"
+
+msgctxt "Tr"
+msgid "Loading…"
+msgstr "Carregando…"
+
+msgctxt "Tr"
+msgid "No tables"
+msgstr "Nenhuma tabela"
+
+msgctxt "Editor"
+msgid "No suggestions"
+msgstr "Nenhuma sugestão"
+
+msgctxt "Tr"
+msgid "Choose a connection first."
+msgstr "Escolha uma conexão primeiro."
+
+msgctxt "Tr"
+msgid "Apply or discard the pending changes first."
+msgstr "Aplique ou descarte as alterações pendentes primeiro."
+
+msgctxt "Tr"
+msgid "Read-only: select the primary key column too, to edit."
+msgstr "Somente leitura: selecione também a coluna da chave primária para editar."
+
+msgctxt "Tr"
+msgid "Read-only: this table has no primary key."
+msgstr "Somente leitura: esta tabela não tem chave primária."
+
+msgctxt "Tr"
+msgid "Read-only: the primary key has no declared type."
+msgstr "Somente leitura: a chave primária não tem tipo declarado."
+
+msgctxt "Tr"
+msgid "1 row changed."
+msgstr "1 linha alterada."
+
+msgctxt "Tr"
+msgid "{} rows changed."
+msgstr "{} linhas alteradas."
+
+msgctxt "Tr"
+msgid "Connected."
+msgstr "Conectado."
+
+msgctxt "Tr"
+msgid "Saved {}"
+msgstr "Salvo em {}"
+
+msgctxt "Tr"
+msgid "Could not save the file: {}"
+msgstr "Não foi possível salvar o arquivo: {}"
+
+msgctxt "Tr"
+msgid "Delete “{}”?"
+msgstr "Excluir “{}”?"
+
+msgctxt "Tr"
+msgid "The saved connection and its password are removed, and its query tabs are closed: their text and unapplied changes are lost. Your databases are not touched."
+msgstr "A conexão salva e a senha dela são removidas, e as abas de consulta dela são fechadas: o texto e as alterações não aplicadas são perdidos. Seus bancos de dados não são tocados."
+
+msgctxt "Tr"
+msgid "Read-only: this table cannot undo a failed change."
+msgstr "Somente leitura: esta tabela não consegue desfazer uma alteração que falhe."
+
+msgctxt "Tr"
+msgid "Run without WHERE?"
+msgstr "Executar sem WHERE?"
+
+msgctxt "Tr"
+msgid "An UPDATE or DELETE statement has no WHERE clause. It may change or delete every row. Continue?"
+msgstr "Um comando UPDATE ou DELETE não tem cláusula WHERE. Ele pode alterar ou excluir todas as linhas. Continuar?"
+
+msgctxt "Tr"
+msgid "Run anyway"
+msgstr "Executar mesmo assim"
+
+msgctxt "Tr"
+msgid "Delete"
+msgstr "Excluir"
+
+msgctxt "Tr"
+msgid "Run a query first."
+msgstr "Execute uma consulta primeiro."
+
+msgctxt "Tr"
+msgid "Nothing to copy: the cell is empty."
+msgstr "Nada para copiar: a célula está vazia."
+
+msgctxt "Tr"
+msgid "There is no statement to run."
+msgstr "Não há comando para executar."
+
+msgctxt "Tr"
+msgid "Close this tab?"
+msgstr "Fechar esta aba?"
+
+msgctxt "Tr"
+msgid "Its changes were not applied and will be lost."
+msgstr "As alterações dela não foram aplicadas e serão perdidas."
+
+msgctxt "Tr"
+msgid "Its text will be closed. Ctrl+Shift+T brings it back until you quit."
+msgstr "O texto dela será fechado. Ctrl+Shift+T a traz de volta até você sair."
+
+msgctxt "Tr"
+msgid "Close tab"
+msgstr "Fechar aba"
+
+msgctxt "Tr"
+msgid "Choose a database file."
+msgstr "Escolha um arquivo de banco de dados."
+
+msgctxt "Tr"
+msgid "Enter the server's host name."
+msgstr "Informe o nome do servidor."
+
+msgctxt "Tr"
+msgid "The changes were not applied"
+msgstr "As alterações não foram aplicadas"
+
+msgctxt "Tr"
+msgid "The keyring is not available"
+msgstr "O chaveiro não está disponível"
+
+msgctxt "Tr"
+msgid "OK"
+msgstr "OK"
+
+msgctxt "Tr"
+msgid "This script has a trigger or routine: select what to run (a routine alone)."
+msgstr "Este script tem um gatilho ou rotina: selecione o que executar (a rotina sozinha)."
+
+msgctxt "Tr"
+msgid "Saved only the first rows, the result was cut: {}"
+msgstr "Salvas apenas as primeiras linhas, o resultado foi cortado: {}"
+
+msgctxt "ConnectDialog"
+msgid "Remove saved password"
+msgstr "Remover a senha salva"
+
+msgctxt "Tr"
+msgid "The port must be a number from 1 to 65535."
+msgstr "A porta deve ser um número de 1 a 65535."
+
+msgctxt "Tr"
+msgid "This tab has a transaction open. Run COMMIT or ROLLBACK first."
+msgstr "Esta aba tem uma transação aberta. Execute COMMIT ou ROLLBACK primeiro."
+
+msgctxt "Tr"
+msgid "The connection was lost with a transaction open, so the server undid it. Nothing ran now."
+msgstr "A conexão caiu com uma transação aberta, e o servidor a desfez. Nada foi executado agora."
+
+msgctxt "Tr"
+msgid "The connection was changed. Discard the changes and run the query again."
+msgstr "A conexão foi alterada. Descarte as alterações e execute a consulta de novo."
+
+msgctxt "Tr"
+msgid "Quit FastDB?"
+msgstr "Sair do FastDB?"
+
+msgctxt "Tr"
+msgid "Running queries are cut off, and changes that were not applied are lost."
+msgstr "As consultas em execução são interrompidas e as alterações não aplicadas são perdidas."
+
+msgctxt "Tr"
+msgid "Not formatted: the formatter would change what this statement does."
+msgstr "Não formatado: o formatador mudaria o que este comando faz."
+
+msgctxt "Tr"
+msgid "table"
+msgstr "tabela"
+
+msgctxt "Tr"
+msgid "field"
+msgstr "campo"
+
+msgctxt "Tr"
+msgid "function"
+msgstr "função"
+
+msgctxt "Tr"
+msgid "keyword"
+msgstr "palavra-chave"
+
+msgctxt "Tr"
+msgid "Quit"
+msgstr "Sair"
+
+msgctxt "Tr"
+msgid "A row could not be found: it was changed or removed by someone else, so nothing was applied. Run the query again to see the current rows."
+msgstr "Uma linha não foi encontrada: ela foi alterada ou removida por outra pessoa, então nada foi aplicado. Execute a consulta de novo para ver as linhas atuais."
+
+msgctxt "Main"
+msgid "Preferences"
+msgstr "Preferências"
+
+msgctxt "Main"
+msgid "Edit connection"
+msgstr "Editar conexão"
+
+msgctxt "Main"
+msgid "Delete connection"
+msgstr "Excluir conexão"
+
+msgctxt "Main"
+msgid "Add connection"
+msgstr "Adicionar conexão"
+
+msgctxt "Main"
+msgid "Reload the databases"
+msgstr "Recarregar os bancos de dados"
+
+msgctxt "Main"
+msgid "Resize the sidebar"
+msgstr "Redimensionar a barra lateral"
+
+msgctxt "Main"
+msgid "No connections yet."
+msgstr "Nenhuma conexão ainda."
+
+msgctxt "Main"
+msgid "Manage connections"
+msgstr "Gerenciar conexões"
+
+msgctxt "Main"
+msgid "No rows"
+msgstr "Nenhuma linha"
+
+msgctxt "Main"
+msgid "Nothing to show yet."
+msgstr "Nada para mostrar ainda."
+
+msgctxt "Main"
+msgid "Close tab"
+msgstr "Fechar aba"
+
+msgctxt "Main"
+msgid "Rename tab"
+msgstr "Renomear aba"
+
+msgctxt "Main"
+msgid "Closed tabs"
+msgstr "Abas fechadas"
+
+msgctxt "Main"
+msgid "New query tab (Ctrl+N)"
+msgstr "Nova aba de consulta (Ctrl+N)"
+
+msgctxt "Main"
+msgid "Run"
+msgstr "Executar"
+
+msgctxt "Main"
+msgid "Stop"
+msgstr "Parar"
+
+msgctxt "Main"
+msgid "Export result as CSV"
+msgstr "Exportar resultado como CSV"
+
+msgctxt "Main"
+msgid "Ctrl+Enter runs the statement under the cursor. Ctrl+Shift+Enter runs them all."
+msgstr "Ctrl+Enter executa o comando sob o cursor. Ctrl+Shift+Enter executa todos."
+
+msgctxt "Main"
+msgid "Add row"
+msgstr "Adicionar linha"
+
+msgctxt "Main"
+msgid "Discard"
+msgstr "Descartar"
+
+msgctxt "Main"
+msgid "Apply…"
+msgstr "Aplicar…"
+
+msgctxt "Tree"
+msgid "New query"
+msgstr "Nova consulta"
+
+msgctxt "Tree"
+msgid "Refresh"
+msgstr "Atualizar"
+
+msgctxt "Tree"
+msgid "Browse data"
+msgstr "Ver dados"
+
+msgctxt "Editor"
+msgid "Format SQL"
+msgstr "Formatar SQL"
+
+msgctxt "Grid"
+msgid "Copy value"
+msgstr "Copiar valor"
+
+msgctxt "Grid"
+msgid "Edit"
+msgstr "Editar"
+
+msgctxt "Grid"
+msgid "Set to NULL"
+msgstr "Definir como NULL"
+
+msgctxt "Grid"
+msgid "Delete row"
+msgstr "Excluir linha"
+
+msgctxt "ConnectDialog"
+msgid "Edit connection"
+msgstr "Editar conexão"
+
+msgctxt "ConnectDialog"
+msgid "New connection"
+msgstr "Nova conexão"
+
+msgctxt "ConnectDialog"
+msgid "Name"
+msgstr "Nome"
+
+msgctxt "ConnectDialog"
+msgid "My database"
+msgstr "Meu banco de dados"
+
+msgctxt "ConnectDialog"
+msgid "Type"
+msgstr "Tipo"
+
+msgctxt "ConnectDialog"
+msgid "Host"
+msgstr "Servidor"
+
+msgctxt "ConnectDialog"
+msgid "Port"
+msgstr "Porta"
+
+msgctxt "ConnectDialog"
+msgid "User"
+msgstr "Usuário"
+
+msgctxt "ConnectDialog"
+msgid "Password"
+msgstr "Senha"
+
+msgctxt "ConnectDialog"
+msgid "Unchanged"
+msgstr "Não alterada"
+
+msgctxt "ConnectDialog"
+msgid "Database"
+msgstr "Banco de dados"
+
+msgctxt "ConnectDialog"
+msgid "All databases"
+msgstr "Todos os bancos"
+
+msgctxt "ConnectDialog"
+msgid "File"
+msgstr "Arquivo"
+
+msgctxt "ConnectDialog"
+msgid "Choose file"
+msgstr "Escolher arquivo"
+
+msgctxt "ConnectDialog"
+msgid "Testing…"
+msgstr "Testando…"
+
+msgctxt "ConnectDialog"
+msgid "Test"
+msgstr "Testar"
+
+msgctxt "ConnectDialog"
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgctxt "CellDialog"
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgctxt "CellDialog"
+msgid "Save"
+msgstr "Salvar"
+
+msgctxt "ConnectDialog"
+msgid "Save"
+msgstr "Salvar"
+
+msgctxt "ConfirmDialog"
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgctxt "RenameDialog"
+msgid "Rename tab"
+msgstr "Renomear aba"
+
+msgctxt "RenameDialog"
+msgid "Tab name"
+msgstr "Nome da aba"
+
+msgctxt "RenameDialog"
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgctxt "RenameDialog"
+msgid "Save"
+msgstr "Salvar"
+
+msgctxt "ClosedTabsDialog"
+msgid "Closed tabs"
+msgstr "Abas fechadas"
+
+msgctxt "ClosedTabsDialog"
+msgid "No closed tabs"
+msgstr "Nenhuma aba fechada"
+
+msgctxt "ClosedTabsDialog"
+msgid "Close"
+msgstr "Fechar"
+
+msgctxt "ApplyDialog"
+msgid "Apply 1 change?"
+msgstr "Aplicar 1 alteração?"
+
+msgctxt "ApplyDialog"
+msgid "Apply {} changes?"
+msgstr "Aplicar {} alterações?"
+
+msgctxt "ApplyDialog"
+msgid "These statements run together. If one fails, none of them is kept."
+msgstr "Estes comandos rodam juntos. Se um falhar, nenhum é mantido."
+
+msgctxt "ApplyDialog"
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgctxt "ApplyDialog"
+msgid "Apply and delete rows"
+msgstr "Aplicar e excluir linhas"
+
+msgctxt "ApplyDialog"
+msgid "Apply"
+msgstr "Aplicar"
+
+msgctxt "Tr"
+msgid "1 match replaced"
+msgstr "1 ocorrência substituída"
+
+msgctxt "Tr"
+msgid "{} matches replaced"
+msgstr "{} ocorrências substituídas"
+
+msgctxt "FindBar"
+msgid "Find in this query"
+msgstr "Localizar nesta consulta"
+
+msgctxt "FindBar"
+msgid "{} of {}"
+msgstr "{} de {}"
+
+msgctxt "FindBar"
+msgid "No match"
+msgstr "Nada encontrado"
+
+msgctxt "FindBar"
+msgid "Previous match"
+msgstr "Ocorrência anterior"
+
+msgctxt "FindBar"
+msgid "Next match"
+msgstr "Próxima ocorrência"
+
+msgctxt "FindBar"
+msgid "Close"
+msgstr "Fechar"
+
+msgctxt "FindBar"
+msgid "Replace with"
+msgstr "Substituir por"
+
+msgctxt "FindBar"
+msgid "Replace"
+msgstr "Substituir"
+
+msgctxt "FindBar"
+msgid "Replace all"
+msgstr "Substituir tudo"
+
+msgctxt "ParamsDialog"
+msgid "Parameters"
+msgstr "Parâmetros"
+
+msgctxt "ParamsDialog"
+msgid "Written into the SQL as typed: put quotes around text."
+msgstr "Entram no SQL como digitados: coloque texto entre aspas."
+
+msgctxt "ParamsDialog"
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgctxt "ParamsDialog"
+msgid "Run"
+msgstr "Executar"
+
+msgctxt "SettingsDialog"
+msgid "Preferences"
+msgstr "Preferências"
+
+msgctxt "SettingsDialog"
+msgid "Appearance"
+msgstr "Aparência"
+
+msgctxt "SettingsDialog"
+msgid "System"
+msgstr "Sistema"
+
+msgctxt "SettingsDialog"
+msgid "Light"
+msgstr "Claro"
+
+msgctxt "SettingsDialog"
+msgid "Dark"
+msgstr "Escuro"
+
+msgctxt "SettingsDialog"
+msgid "Language"
+msgstr "Idioma"
+
+msgctxt "SettingsDialog"
+msgid "Indentation"
+msgstr "Recuo"
+
+msgctxt "SettingsDialog"
+msgid "2 spaces"
+msgstr "2 espaços"
+
+msgctxt "SettingsDialog"
+msgid "4 spaces"
+msgstr "4 espaços"
+
+msgctxt "SettingsDialog"
+msgid "About"
+msgstr "Sobre"
+
+msgctxt "SettingsDialog"
+msgid "Close"
+msgstr "Fechar"
+
+msgctxt "About"
+msgid "A light database client for MariaDB, MySQL and SQLite, built with Rust and Slint."
+msgstr "Um cliente de banco de dados leve para MariaDB, MySQL e SQLite, feito com Rust e Slint."
+
+msgctxt "AboutCard"
+msgid "Version {}"
+msgstr "Versão {}"
+
+msgctxt "AboutCard"
+msgid "Author: {}"
+msgstr "Autor: {}"
+
+msgctxt "AboutCard"
+msgid "License: {}"
+msgstr "Licença: {}"
+
+msgctxt "AboutCard"
+msgid "Close"
+msgstr "Fechar"

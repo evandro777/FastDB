@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=FastDB
+Type=Application
+GenericName=Database Client
+Comment=Light database client for MariaDB, MySQL and SQLite
+Keywords=database;sql;mysql;mariadb;sqlite;query;
+Exec=fastdb
+Categories=Development;Database;
+Icon=io.github.evandro777.FastDB
+Terminal=false

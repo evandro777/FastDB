@@ -1,0 +1,233 @@
+//! Saved connections: the dialog (add, edit, test, choose a file) and deleting one.
+use super::*;
+
+pub(super) fn open_connection_dialog(app: &mut App, ui: &Main, ci: Option<usize>) {
+    app.editing = ci.map(|i| app.settings.connections[i].id.clone());
+    let cfg = ci.map_or_else(
+        || ConnConfig {
+            kind: Kind::MariaDb,
+            host: "127.0.0.1".into(),
+            port: 3306,
+            ..Default::default()
+        },
+        |i| app.settings.connections[i].clone(),
+    );
+    ui.set_connect_editing(ci.is_some());
+    ui.set_c_name(cfg.name.into());
+    ui.set_c_kind(Kind::ALL.iter().position(|k| *k == cfg.kind).unwrap_or(0) as i32);
+    ui.set_c_host(cfg.host.into());
+    ui.set_c_port(if cfg.port == 0 {
+        SharedString::default()
+    } else {
+        cfg.port.to_string().into()
+    });
+    ui.set_c_user(cfg.user.into());
+    ui.set_c_password(SharedString::default());
+    ui.set_c_database(cfg.database.into());
+    ui.set_c_path(cfg.path.into());
+    ui.set_c_has_password(ci.is_some());
+    ui.set_c_forget_password(false);
+    app.test_run += 1;
+    ui.set_c_testing(false);
+    ui.set_c_test_message(SharedString::default());
+    ui.set_connect_open(true);
+}
+
+/// The connection the dialog describes. Err: what is missing, in the dialog's own words.
+fn config_from_dialog(app: &App, ui: &Main) -> Result<ConnConfig, SharedString> {
+    let kind = Kind::ALL.get(ui.get_c_kind() as usize).copied().unwrap_or_default();
+    let tr = ui.global::<Tr>();
+    let (host, path) = (ui.get_c_host().trim().to_string(), ui.get_c_path().trim().to_string());
+    if kind == Kind::Sqlite && path.is_empty() {
+        return Err(tr.invoke_need_file());
+    }
+    if kind != Kind::Sqlite && host.is_empty() {
+        return Err(tr.invoke_need_host());
+    }
+    let name = ui.get_c_name().trim().to_string();
+    let id = app.editing.clone().unwrap_or_else(new_id);
+    Ok(ConnConfig {
+        name: if !name.is_empty() {
+            name
+        } else if kind == Kind::Sqlite {
+            std::path::Path::new(&path)
+                .file_name()
+                .map_or(path.clone(), |n| n.to_string_lossy().into_owned())
+        } else {
+            host.clone()
+        },
+        id,
+        kind,
+        host,
+        port: match ui.get_c_port().trim() {
+            "" => kind.default_port(),
+            _ if kind == Kind::Sqlite => 0,
+            p => p.parse().map_err(|_| tr.invoke_bad_port())?,
+        },
+        user: ui.get_c_user().trim().to_string(),
+        database: ui.get_c_database().trim().to_string(),
+        path,
+    })
+}
+
+/// An id no other connection has: the clock in nanoseconds.
+fn new_id() -> String {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{t:x}")
+}
+
+/// Whether an edit changed nothing a session depends on.
+pub(super) fn only_renamed(old: &ConnConfig, new: &ConnConfig) -> bool {
+    ConnConfig {
+        name: new.name.clone(),
+        ..old.clone()
+    } == *new
+}
+
+pub(super) fn connect_save(app: &mut App, ui: &Main) {
+    let cfg = match config_from_dialog(app, ui) {
+        Ok(c) => c,
+        Err(why) => {
+            ui.set_c_test_ok(false);
+            ui.set_c_test_message(why);
+            return;
+        }
+    };
+    let password = ui.get_c_password().to_string();
+    // A new name alone leaves running queries and open transactions alone.
+    if password.is_empty()
+        && !ui.get_c_forget_password()
+        && let Some(i) = app.conn_index(&cfg.id)
+        && only_renamed(&app.settings.connections[i], &cfg)
+    {
+        app.settings.connections[i] = cfg;
+        app.save_settings();
+        ui.set_connect_open(false);
+        refresh(app, ui);
+        ui.invoke_focus_editor();
+        return;
+    }
+    app.stop_connection(&cfg.id);
+    // An existing connection keeps its saved password unless a new one was typed or it is to be removed. One that
+    // becomes a SQLite file has no use for it, and deleting the connection later would not look for it.
+    let was_server = app.cfg(&cfg.id).is_some_and(|c| c.kind != Kind::Sqlite);
+    if (ui.get_c_forget_password() && cfg.kind != Kind::Sqlite) || (was_server && cfg.kind == Kind::Sqlite) {
+        // Remembered as empty, so a session opened before the keyring is done does not read the old one.
+        app.typed_passwords.insert(cfg.id.clone(), String::new());
+        let (id, weak, fixture) = (cfg.id.clone(), app.weak.clone(), app.fixture);
+        std::thread::spawn(move || {
+            if !fixture && let Err(e) = fastdb_core::secrets::delete(&id) {
+                worker::push(&weak, Event::SecretFailed(e));
+            }
+        });
+    } else if !password.is_empty() && cfg.kind != Kind::Sqlite {
+        // The sessions opened below use it straight away, without waiting for the keyring.
+        app.typed_passwords.insert(cfg.id.clone(), password.clone());
+        let (id, label, weak) = (cfg.id.clone(), cfg.name.clone(), app.weak.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = fastdb_core::secrets::set(&id, &label, &password) {
+                worker::push(&weak, Event::SecretFailed(e));
+            }
+        });
+    }
+    match app.conn_index(&cfg.id) {
+        Some(i) => app.settings.connections[i] = cfg.clone(),
+        None => app.settings.connections.push(cfg.clone()),
+    }
+    app.save_settings();
+    // Whatever was open on the old settings starts over: its sessions reconnect with the new ones on the next use.
+    app.nodes.remove(&cfg.id);
+    for t in app.tabs.iter_mut().filter(|t| t.conn.as_ref() == Some(&cfg.id)) {
+        t.session = None;
+        // shortcut: saving a connection rolls back its tabs' open transactions without asking; ask first if it bites.
+        t.in_transaction = false;
+    }
+    // A tab that had no connection (the first one, before any was saved) takes this one.
+    for t in app.tabs.iter_mut().filter(|t| t.conn.is_none()) {
+        t.conn = Some(cfg.id.clone());
+    }
+    ui.set_connect_open(false);
+    app.nodes.insert(cfg.id.clone(), ConnNode::default());
+    // The sidebar goes to the connection that was just saved or edited.
+    show_connection(app, ui, Some(cfg.id.clone()));
+    refresh(app, ui);
+    ui.invoke_focus_editor();
+}
+
+pub(super) fn connect_test(app: &mut App, ui: &Main) {
+    let cfg = match config_from_dialog(app, ui) {
+        Ok(c) => c,
+        Err(why) => {
+            ui.set_c_test_ok(false);
+            ui.set_c_test_message(why);
+            return;
+        }
+    };
+    let forget = ui.get_c_forget_password();
+    let typed = if forget {
+        String::new()
+    } else {
+        ui.get_c_password().to_string()
+    };
+    let (editing, weak) = (app.editing.clone().filter(|_| !forget), app.weak.clone());
+    // Sessions use a password typed this run before asking the keyring, so Test does too.
+    let remembered = editing.as_ref().and_then(|id| app.typed_passwords.get(id)).cloned();
+    ui.set_c_testing(true);
+    ui.set_c_test_message(SharedString::default());
+    app.test_run += 1;
+    let run = app.test_run;
+    std::thread::spawn(move || {
+        // Empty on an existing connection means "keep the saved one", so that is the one to try.
+        let password = match (typed.is_empty(), editing, cfg.kind) {
+            (true, Some(id), kind) if kind != Kind::Sqlite => {
+                remembered.map_or_else(|| fastdb_core::secrets::get(&id).map(Option::unwrap_or_default), Ok)
+            }
+            (_, _, Kind::Sqlite) => Ok(String::new()),
+            _ => Ok(typed),
+        };
+        // As a session does, an unreadable keyring still tries with no password. If that fails, say why the saved one
+        // was not used, or the server's "access denied" reads as a wrong password.
+        let (password, keyring) = match password {
+            Ok(p) => (p, None),
+            Err(e) => (String::new(), Some(e)),
+        };
+        let result = db::connect(&cfg, &password)
+            .map(|_| ())
+            .map_err(|e| keyring.into_iter().chain([e]).collect::<Vec<_>>().join("\n"));
+        worker::push(&weak, Event::Tested { run, result });
+    });
+}
+
+pub(super) fn connect_choose_file(app: &mut App) {
+    let weak = app.weak.clone();
+    std::thread::spawn(move || {
+        let picked = rfd::FileDialog::new()
+            .pick_file()
+            .map(|p| p.to_string_lossy().into_owned());
+        if let Some(p) = picked {
+            worker::push(&weak, Event::PickedFile(p));
+        }
+    });
+}
+
+pub(super) fn delete_connection(app: &mut App, ui: &Main, id: &str) {
+    let had_password = app.cfg(id).is_some_and(|c| c.kind != Kind::Sqlite);
+    app.forget_connection(id);
+    let next = if app.side.as_deref() == Some(id) {
+        app.settings.connections.first().map(|c| c.id.clone())
+    } else {
+        app.side.clone()
+    };
+    show_connection(app, ui, next);
+    if !app.fixture && had_password {
+        let (id, weak) = (id.to_string(), app.weak.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = fastdb_core::secrets::delete(&id) {
+                worker::push(&weak, Event::SecretFailed(e));
+            }
+        });
+    }
+    refresh(app, ui);
+}

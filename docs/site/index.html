@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FastDB</title>
+<meta name="description" content="A light database client for MariaDB, MySQL and SQLite: query tabs, an SQL editor with syntax colors, and editable results.">
+<meta property="og:title" content="FastDB">
+<meta property="og:description" content="A light database client for MariaDB, MySQL and SQLite: query tabs, an SQL editor with syntax colors, and editable results.">
+<meta property="og:image" content="https://evandro777.github.io/FastDB/screenshots/main-light.png">
+<script>document.documentElement.className = "js";</script>
+<style>
+  :root { --paper:#fbfbfa; --ink:#1f2124; --quiet:#62666c; --line:#e1e2e4; --code:#f1f2f3; --tile:#8a5a3c; --on-tile:#fff; --focus:#0b6fd6; }
+  @media (prefers-color-scheme: dark) {
+    :root { --paper:#1b1c1e; --ink:#e8e9eb; --quiet:#a0a4aa; --line:#34363a; --code:#232528; --tile:#d3a98c; --on-tile:#15171a; --focus:#6cb2ff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--paper); color:var(--ink); font:16px/1.6 system-ui, sans-serif; }
+  main { max-width: 960px; margin: 0 auto; padding: 0 16px 64px; }
+  p, dd, li { max-width: 68ch; }
+  a { color: inherit; text-underline-offset: 3px; }
+  a:focus-visible, button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  h1 { font-size: 2.75rem; line-height: 1.1; margin: 0; letter-spacing: -.01em; }
+  h2 { font-size: 1.75rem; line-height: 1.2; margin: 64px 0 12px; }
+  code, pre { font: .9em ui-monospace, monospace; }
+  pre { background:var(--code); padding:14px 16px; border-radius:8px; overflow-x:auto; }
+  small, .quiet { color:var(--quiet); }
+
+  .top { display:flex; align-items:center; gap:10px; padding:20px 0; }
+  .top img { width:32px; height:32px; }
+  .top b { font-size:1.1rem; }
+  .top nav { margin-left:auto; display:flex; gap:20px; }
+  .top nav a { color:var(--quiet); text-decoration:none; }
+  .top nav a:hover { color:var(--ink); text-decoration:underline; }
+
+  .pitch { font-size:1.25rem; color:var(--quiet); margin:16px 0 24px; }
+  .go { display:flex; flex-wrap:wrap; gap:12px; margin-bottom:40px; }
+  .go a { padding:6px 16px; border-radius:6px; text-decoration:none; border:1px solid var(--line); }
+  .go a:first-child { background:var(--tile); border-color:var(--tile); color:var(--on-tile); font-weight:600; }
+  .go a:hover { text-decoration:underline; }
+
+  /* The kit's own TabBar, drawn in HTML: flat, left-aligned, a hairline under it and an underline on the active tab. */
+  .tabs { display:flex; flex-wrap:wrap; border-bottom:1px solid var(--line); }
+  .tabs button { all:unset; cursor:pointer; padding:5px 14px; height:32px; color:var(--quiet); border-bottom:2px solid transparent; margin-bottom:-1px; display:flex; gap:6px; align-items:center; }
+  .tabs button:hover { color:var(--ink); }
+  .tabs button[aria-selected="true"] { color:var(--ink); font-weight:600; border-bottom-color:var(--tile); }
+  .tabs button:focus-visible { outline:2px solid var(--focus); outline-offset:-2px; }
+  .tabs .count { font-size:.75rem; min-width:18px; height:18px; border-radius:9px; background:var(--code); text-align:center; line-height:18px; }
+  .frame { border:1px solid var(--line); border-top:0; border-radius:0 0 8px 8px; overflow:hidden; background:var(--code); }
+  .frame img { display:block; width:100%; height:auto; }
+  .panel + .panel { margin-top:16px; }
+  .js .panel[hidden] { display:none; }
+  .js .panel { animation: swap .12s ease-out; }
+  @keyframes swap { from { opacity:0; } }
+  .caption { margin:12px 0 0; color:var(--quiet); }
+
+  dl { display:grid; grid-template-columns: minmax(10rem, 14rem) 1fr; gap:10px 24px; margin:0; }
+  dt { font-weight:600; }
+  dd { margin:0; color:var(--quiet); }
+  ol { padding-left:1.4rem; }
+  li { margin:6px 0; }
+  .family { columns: 2 280px; list-style:none; padding:0; }
+  .family li { break-inside:avoid; }
+  .family a { font-weight:600; }
+
+  @media (max-width: 640px) {
+    h1 { font-size:2.1rem; }
+    dl { grid-template-columns: 1fr; gap:2px; }
+    dd { margin-bottom:12px; }
+    .top nav { gap:14px; }
+  }
+  @media (prefers-reduced-motion: reduce) { .js .panel { animation:none; } }
+</style>
+</head>
+<body>
+<main>
+  <div class="top">
+    <img src="icon.svg" alt="" width="32" height="32">
+    <b>FastDB</b>
+    <nav>
+      <a href="https://github.com/evandro777/FastDB">GitHub</a>
+      <a href="https://github.com/evandro777/FastDB/releases">Releases</a>
+    </nav>
+  </div>
+
+  <header>
+    <h1>A light database client for Linux</h1>
+    <p class="pitch">Browse and query MariaDB, MySQL and SQLite from one small window. Query tabs, an SQL editor with syntax colors, and results you can edit. Rust and Slint, no async runtime.</p>
+    <div class="go">
+      <a href="#install">Install</a>
+    </div>
+  </header>
+
+  <section aria-label="The app">
+    <div class="tabs" role="tablist">
+      <button role="tab" id="t-main" aria-controls="p-main" aria-selected="true">Queries</button>
+      <button role="tab" id="t-apply" aria-controls="p-apply" aria-selected="false" tabindex="-1">Edit rows</button>
+      <button role="tab" id="t-connect" aria-controls="p-connect" aria-selected="false" tabindex="-1">Connections</button>
+      <button role="tab" id="t-settings" aria-controls="p-settings" aria-selected="false" tabindex="-1">Preferences</button>
+    </div>
+    <div class="frame">
+      <div class="panel" id="p-main" role="tabpanel" aria-labelledby="t-main">
+        <picture><source media="(prefers-color-scheme: dark)" srcset="screenshots/main-dark.png"><img src="screenshots/main-light.png" width="1100" height="700" alt="FastDB with the schema tree on the left, query tabs on top, an SQL editor and a result grid with changed, added and deleted rows marked"></picture>
+      </div>
+      <div class="panel" id="p-apply" role="tabpanel" aria-labelledby="t-apply" hidden>
+        <picture><source media="(prefers-color-scheme: dark)" srcset="screenshots/apply-dark.png"><img src="screenshots/apply-light.png" width="1100" height="700" loading="lazy" alt="The dialog that lists the UPDATE, INSERT and DELETE statements before they run"></picture>
+      </div>
+      <div class="panel" id="p-connect" role="tabpanel" aria-labelledby="t-connect" hidden>
+        <picture><source media="(prefers-color-scheme: dark)" srcset="screenshots/connect-dark.png"><img src="screenshots/connect-light.png" width="1100" height="700" loading="lazy" alt="The new connection dialog: name, type, host, port, user, password and database, with a connection test"></picture>
+      </div>
+      <div class="panel" id="p-settings" role="tabpanel" aria-labelledby="t-settings" hidden>
+        <picture><source media="(prefers-color-scheme: dark)" srcset="screenshots/settings-dark.png"><img src="screenshots/settings-light.png" width="1100" height="700" loading="lazy" alt="Preferences: appearance and language"></picture>
+      </div>
+    </div>
+    <p class="caption" id="caption">Several queries open at once, each with its own editor and result.</p>
+  </section>
+
+  <h2>What it does</h2>
+  <dl>
+    <dt>Query tabs</dt><dd>Each tab has its own SQL editor, connection, database and result, and its own session, so a slow query in one tab never blocks another. Ctrl+Enter runs the statement under the cursor, Ctrl+Shift+Enter runs them all, Esc stops a running query.</dd>
+    <dt>SQL editor</dt><dd>Syntax colors, undo, multi-line editing and large scripts without lag.</dd>
+    <dt>Edit rows</dt><dd>Open a table, change cells, add and delete rows. Changed, added and deleted rows are marked, nothing is written until you apply, and the SQL is shown first. Needs a primary key.</dd>
+    <dt>MariaDB, MySQL and SQLite</dt><dd>One engine layer behind a small interface, so more databases can be added later.</dd>
+    <dt>Private</dt><dd>Passwords are kept in the system keyring, never in a file. Settings are written atomically and a damaged file is kept as a backup.</dd>
+    <dt>Export and system look</dt><dd>Save any result as CSV. Follows the system accent and light or dark mode. English and Portuguese included.</dd>
+  </dl>
+
+  <h2 id="install">Install with Flatpak (updates itself)</h2>
+  <p>This remote keeps FastDB updated with <code>flatpak update</code> and your software centre:</p>
+<pre>flatpak remote-add --system --if-not-exists fastdb https://evandro777.github.io/FastDB/fastdb.flatpakrepo
+flatpak install --system fastdb io.github.evandro777.FastDB</pre>
+  <p><small>Use <code>--system</code>: Linux Mint's Update Manager only looks at system-wide Flatpaks. The runtime comes from
+     Flathub. The remote is GPG-signed, but the key lives in the
+     <a href="https://github.com/evandro777/FastDB">source repository</a>, so it is only as trustworthy as that.</small></p>
+
+  <h2>Or the AppImage</h2>
+  <p>Download <code>FastDB-&lt;version&gt;-x86_64.AppImage</code> from the
+     <a href="https://github.com/evandro777/FastDB/releases/latest">latest release</a>, <code>chmod +x</code> it and run it.
+     It uses the fontconfig, xkbcommon and X11 libraries already on your system, and carries update information, so
+     AppImageUpdate, Gear Lever or AppManager download only what changed.</p>
+  <p class="quiet">Run one of the two, not both: they use different data folders.</p>
+
+
+  <h2>The Fast apps</h2>
+  <p>Light apps with the same look, built the same way:</p>
+  <ul class="family">
+    <li><a href="https://github.com/evandro777/FastApiClient">FastApiClient</a><br><small>REST API client</small></li>
+    <li><a href="https://github.com/evandro777/FastCheckup">FastCheckup</a><br><small>Inspect your system and act on each finding</small></li>
+    <li><a href="https://github.com/evandro777/FastClipboard">FastClipboard</a><br><small>Clipboard history</small></li>
+    <li><a href="https://github.com/evandro777/FastClock">FastClock</a><br><small>Alarm, timer, stopwatch and Pomodoro</small></li>
+    <li><a href="https://github.com/evandro777/FastMoji">FastMoji</a><br><small>Popup emoji picker</small></li>
+    <li><a href="https://github.com/evandro777/FastProcMan">FastProcMan</a><br><small>Process manager</small></li>
+    <li><a href="https://github.com/evandro777/FastSync">FastSync</a><br><small>Two-way cloud folder sync</small></li>
+  </ul>
+
+  <h2>License</h2>
+  <p>GPL-3.0-or-later. See the <a href="https://github.com/evandro777/FastDB">repository</a>.</p>
+</main>
+<script>
+// Tabs: one panel shown at a time. Without this script every screenshot is simply listed.
+(function () {
+  var tabs = [].slice.call(document.querySelectorAll('[role=tab]'));
+  var captions = {
+    "t-main": "Several queries open at once, each with its own editor and result.",
+    "t-apply": "The SQL is shown before it runs, and all of it is applied together or not at all.",
+    "t-connect": "MariaDB, MySQL or a SQLite file. Test the connection before saving.",
+    "t-settings": "Appearance and language, remembered between runs."
+  };
+  function show(tab) {
+    tabs.forEach(function (t) {
+      var on = t === tab;
+      t.setAttribute('aria-selected', on);
+      t.tabIndex = on ? 0 : -1;
+      document.getElementById(t.getAttribute('aria-controls')).hidden = !on;
+    });
+    document.getElementById('caption').textContent = captions[tab.id];
+  }
+  tabs.forEach(function (t, i) {
+    t.addEventListener('click', function () { show(t); });
+    t.addEventListener('keydown', function (e) {
+      var j = e.key === 'ArrowRight' ? i + 1 : e.key === 'ArrowLeft' ? i - 1 : -1;
+      if (j < 0) return;
+      var next = tabs[(j + tabs.length) % tabs.length];
+      show(next); next.focus(); e.preventDefault();
+    });
+  });
+})();
+</script>
+</body>
+</html>

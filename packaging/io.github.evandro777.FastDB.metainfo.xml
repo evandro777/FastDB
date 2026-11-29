@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+    <id>io.github.evandro777.FastDB</id>
+    <name>FastDB</name>
+    <summary>A light database client for MariaDB, MySQL and SQLite</summary>
+    <metadata_license>FSFAP</metadata_license>
+    <project_license>GPL-3.0-or-later</project_license>
+    <developer id="io.github.evandro777">
+        <name translatable="no">evandro777</name>
+    </developer>
+    <url type="homepage">https://evandro777.github.io/FastDB/</url>
+    <url type="bugtracker">https://github.com/evandro777/FastDB/issues</url>
+    <url type="vcs-browser">https://github.com/evandro777/FastDB</url>
+    <description>
+        <p>FastDB is a small, quick database client for MariaDB, MySQL and SQLite. Browse a connection's databases and tables, write SQL in an editor with syntax colors, and keep several queries open in tabs, each with its own result.</p>
+        <ul>
+            <li>Query tabs: Ctrl+Enter runs the statement under the cursor, Ctrl+Shift+Enter runs them all, Esc stops a running query.</li>
+            <li>Open a table to see its rows. If it has a primary key you can edit cells, add and delete rows, and review the SQL before it is applied.</li>
+            <li>Export any result as CSV.</li>
+            <li>Passwords are kept in the system keyring, not in a file.</li>
+        </ul>
+    </description>
+    <screenshots>
+        <screenshot type="default">
+            <image>https://evandro777.github.io/FastDB/screenshots/main-light.png</image>
+            <caption>Query tabs, the schema tree and a result with edits waiting to be applied</caption>
+        </screenshot>
+        <screenshot>
+            <image>https://evandro777.github.io/FastDB/screenshots/apply-light.png</image>
+            <caption>The SQL that will run, shown before it is applied</caption>
+        </screenshot>
+        <screenshot>
+            <image>https://evandro777.github.io/FastDB/screenshots/connect-light.png</image>
+            <caption>Adding a connection</caption>
+        </screenshot>
+    </screenshots>
+    <branding>
+        <color type="primary" scheme_preference="light">#c9d1df</color>
+        <color type="primary" scheme_preference="dark">#4b5568</color>
+    </branding>
+    <launchable type="desktop-id">io.github.evandro777.FastDB.desktop</launchable>
+    <content_rating type="oars-1.1"/>
+    <releases>
+        <release version="0.1.0" date="2026-11-29">
+            <description>
+                <p>First release.</p>
+            </description>
+        </release>
+    </releases>
+</component>

@@ -1,0 +1,97 @@
+// The schema tree in the sidebar: databases > tables of one connection, flattened by Rust (which keeps what is expanded).
+// This file only draws the rows and reports clicks, so the tree stays a plain list and costs nothing while closed.
+import { Palette, ListView } from "std-widgets.slint";
+import { Family } from "family.slint";
+import { Icon } from "controls.slint";
+
+// The tree shows one connection: its databases (kind 1) and their tables (kind 2), plus lines of text (kind 3: loading,
+// an error, "no tables"). The connection itself is picked above the tree.
+export struct TreeRow { kind: int, label: string, depth: int, expanded: bool, busy: bool, selected: bool, error: bool }
+
+export component Tree inherits Rectangle {
+    in property <[TreeRow]> rows;
+    // Single click: a database opens or closes, a table is only picked.
+    callback clicked(int);
+    // Double click on a table: browse its rows.
+    callback opened(int);
+    // A context-menu entry: 0 refresh a database, 3 browse a table, 4 new query here.
+    callback action(int, int);
+    property <int> menu-row: -1;
+    property <int> menu-request;
+
+    tree_keys := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        key-pressed(event) => {
+            if event.text == Key.Menu && root.menu-row >= 0 {
+                root.menu-request += 1;
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ListView {
+        for row[i] in root.rows: Rectangle {
+            height: 28px;
+            if row.selected: Rectangle { background: Family.selected; }
+            // x and y are explicit: a child with none is centered in its parent.
+            if row.selected: Rectangle { x: 0px; y: 0px; width: Family.selected-bar; background: Palette.accent-background; }
+            HorizontalLayout {
+                padding-left: 8px + row.depth * 14px;
+                padding-right: 8px;
+                spacing: 6px;
+                // The chevron turns down when open. A table and a message have none, but keep the column so names line up.
+                Rectangle {
+                    width: 14px;
+                    // Two files, not one turned 90 degrees: the software renderer does not rotate images.
+                    if row.kind < 2: Icon {
+                        source: row.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                        width: 14px;
+                        height: 14px;
+                    }
+                }
+                if row.kind < 3: VerticalLayout {
+                    alignment: center;
+                    Icon {
+                        source: row.kind == 1 ? @image-url("icons/database.svg") : @image-url("icons/table.svg");
+                        width: 16px;
+                        height: 16px;
+                    }
+                }
+                Text {
+                    text: row.label;
+                    color: row.error ? Family.danger : row.kind == 3 ? Family.muted : Palette.foreground;
+                    font-size: row.kind == 3 ? Family.caption : Family.body;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                }
+            }
+            if row.kind != 3: TouchArea {
+                mouse-cursor: pointer;
+                clicked => { tree_keys.focus(); root.menu-row = i; root.clicked(i); }
+                double-clicked => { root.opened(i); }
+            }
+            // After the TouchArea, so it is above it: a TouchArea takes every mouse button, and a menu area under one
+            // never sees the right click. It passes the left button down, so clicks and double clicks still arrive.
+            if row.kind != 3: row_menu := ContextMenuArea {
+                property <int> request: root.menu-request;
+                changed request => {
+                    if root.menu-row == i {
+                        row_menu.show({ x: 0px, y: 28px });
+                    }
+                }
+                Menu {
+                    if row.kind == 1: MenuItem { title: @tr("New query"); activated => { root.action(i, 4); } }
+                    if row.kind == 1: MenuItem { title: @tr("Refresh"); activated => { root.action(i, 0); } }
+                    if row.kind == 2: MenuItem { title: @tr("Browse data"); activated => { root.action(i, 3); } }
+                    if row.kind == 2: MenuItem { title: @tr("New query"); activated => { root.action(i, 4); } }
+                }
+            }
+        }
+    }
+}

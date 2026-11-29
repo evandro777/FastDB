@@ -1,0 +1,901 @@
+import { Button, ComboBox, Palette, ScrollView } from "std-widgets.slint";
+import { Family } from "family.slint";
+import { AboutCard, PrefRow } from "about.slint";
+import { AlertIcon, CloseButton, GhostButton, IconButton, MenuButton, TabItem } from "controls.slint";
+import { CompletionItem, Editor, Span, SelRect } from "editor.slint";
+import { Grid, GridColumn, GridRow } from "grid.slint";
+import { Tree, TreeRow } from "tree.slint";
+import { Divider } from "divider.slint";
+import { ApplyDialog, CellDialog, ClosedTabInfo, ClosedTabsDialog, ConfirmDialog, ConnectDialog, Dialog, Param, ParamsDialog, RenameDialog } from "dialogs.slint";
+import { FindBar } from "find.slint";
+
+export struct TabInfo { title: string, busy: bool, pending: bool }
+
+// Strings built in Rust go through this global (never `format!` user-visible text in Rust). Each count has its own
+// singular, so a result never reads "1 rows".
+export global Tr {
+    public pure function rows(n: int) -> string { return n == 1 ? @tr("1 row") : @tr("{} rows", n); }
+    public pure function affected(n: int) -> string { return n == 1 ? @tr("1 row affected") : @tr("{} rows affected", n); }
+    public pure function statements(n: int) -> string { return n == 1 ? @tr("1 statement") : @tr("{} statements", n); }
+    public pure function pending(n: int) -> string { return n == 1 ? @tr("1 pending change") : @tr("{} pending changes", n); }
+    public pure function cut(n: int) -> string { return @tr("Only the first {} rows are shown.", n); }
+    public pure function took-ms(n: int) -> string { return @tr("{} ms", n); }
+    public pure function took-s(seconds: string) -> string { return @tr("{} s", seconds); }
+    public pure function query-title(n: int) -> string { return @tr("Query {}", n); }
+    public pure function query() -> string { return @tr("Query"); }
+    public pure function stopped() -> string { return @tr("Stopped."); }
+    public pure function replaced(n: int) -> string { return n == 1 ? @tr("1 match replaced") : @tr("{} matches replaced", n); }
+    public pure function running() -> string { return @tr("Running…"); }
+    public pure function loading() -> string { return @tr("Loading…"); }
+    public pure function no-tables() -> string { return @tr("No tables"); }
+    public pure function no-connection() -> string { return @tr("Choose a connection first."); }
+    public pure function finish-pending() -> string { return @tr("Apply or discard the pending changes first."); }
+    public pure function key-hidden() -> string { return @tr("Read-only: select the primary key column too, to edit."); }
+    public pure function no-key() -> string { return @tr("Read-only: this table has no primary key."); }
+    public pure function untyped-key() -> string { return @tr("Read-only: the primary key has no declared type."); }
+    public pure function applied(n: int) -> string { return n == 1 ? @tr("1 row changed.") : @tr("{} rows changed.", n); }
+    public pure function connected() -> string { return @tr("Connected."); }
+    public pure function saved-csv(path: string) -> string { return @tr("Saved {}", path); }
+    public pure function saved-csv-cut(path: string) -> string { return @tr("Saved only the first rows, the result was cut: {}", path); }
+    public pure function csv-failed(why: string) -> string { return @tr("Could not save the file: {}", why); }
+    public pure function delete-title(name: string) -> string { return @tr("Delete “{}”?", name); }
+    public pure function delete-body() -> string { return @tr("The saved connection and its password are removed, and its query tabs are closed: their text and unapplied changes are lost. Your databases are not touched."); }
+    public pure function no-transaction() -> string { return @tr("Read-only: this table cannot undo a failed change."); }
+    public pure function no-where-title() -> string { return @tr("Run without WHERE?"); }
+    public pure function no-where-body() -> string { return @tr("An UPDATE or DELETE statement has no WHERE clause. It may change or delete every row. Continue?"); }
+    public pure function no-where-label() -> string { return @tr("Run anyway"); }
+    public pure function delete-label() -> string { return @tr("Delete"); }
+    public pure function nothing-to-export() -> string { return @tr("Run a query first."); }
+    public pure function nothing-to-copy() -> string { return @tr("Nothing to copy: the cell is empty."); }
+    public pure function nothing-to-run() -> string { return @tr("There is no statement to run."); }
+    public pure function close-title() -> string { return @tr("Close this tab?"); }
+    public pure function close-body() -> string { return @tr("Its changes were not applied and will be lost."); }
+    public pure function close-text-body() -> string { return @tr("Its text will be closed. Ctrl+Shift+T brings it back until you quit."); }
+    public pure function close-label() -> string { return @tr("Close tab"); }
+    public pure function need-file() -> string { return @tr("Choose a database file."); }
+    public pure function need-host() -> string { return @tr("Enter the server's host name."); }
+    public pure function apply-failed-title() -> string { return @tr("The changes were not applied"); }
+    public pure function secret-title() -> string { return @tr("The keyring is not available"); }
+    public pure function ok() -> string { return @tr("OK"); }
+    public pure function select-routine() -> string { return @tr("This script has a trigger or routine: select what to run (a routine alone)."); }
+    public pure function bad-port() -> string { return @tr("The port must be a number from 1 to 65535."); }
+    public pure function in-transaction() -> string { return @tr("This tab has a transaction open. Run COMMIT or ROLLBACK first."); }
+    public pure function lost() -> string { return @tr("The connection was lost with a transaction open, so the server undid it. Nothing ran now."); }
+    public pure function connection-changed() -> string { return @tr("The connection was changed. Discard the changes and run the query again."); }
+    public pure function quit-title() -> string { return @tr("Quit FastDB?"); }
+    public pure function quit-body() -> string { return @tr("Running queries are cut off, and changes that were not applied are lost."); }
+    public pure function not-formatted() -> string { return @tr("Not formatted: the formatter would change what this statement does."); }
+    public pure function category-table() -> string { return @tr("table"); }
+    public pure function category-field() -> string { return @tr("field"); }
+    public pure function category-function() -> string { return @tr("function"); }
+    public pure function category-keyword() -> string { return @tr("keyword"); }
+    public pure function quit-label() -> string { return @tr("Quit"); }
+    public pure function row-gone() -> string { return @tr("A row could not be found: it was changed or removed by someone else, so nothing was applied. Run the query again to see the current rows."); }
+}
+
+component SettingsDialog inherits Dialog {
+    // 0 follows the system, 1 light, 2 dark (settings.theme).
+    in-out property <int> color-scheme-index;
+    // 0 follows the system, 1 English, 2 Português (settings.language).
+    in-out property <int> language-index;
+    // 0 two spaces, 1 four spaces (settings.indent).
+    in-out property <int> indent-index;
+    callback show-about();
+
+    Text { text: @tr("Preferences"); font-size: Family.page-title; font-weight: Family.page-weight; }
+    ScrollView {
+        // A ScrollView does not report its content's height, so the card would collapse to a sliver.
+        preferred-height: content.preferred-height;
+        content := VerticalLayout {
+            alignment: start;
+            spacing: 12px;
+            PrefRow {
+                label: @tr("Appearance");
+                ComboBox {
+                    width: Family.control-width;
+                    model: [@tr("System"), @tr("Light"), @tr("Dark")];
+                    current-index <=> root.color-scheme-index;
+                }
+            }
+            PrefRow {
+                label: @tr("Language");
+                // Language names stay in their own language, so they are not translated.
+                ComboBox {
+                    width: Family.control-width;
+                    model: [@tr("System"), "English", "Português (Brasil)"];
+                    current-index <=> root.language-index;
+                }
+            }
+            PrefRow {
+                label: @tr("Indentation");
+                ComboBox {
+                    width: Family.control-width;
+                    model: [@tr("2 spaces"), @tr("4 spaces")];
+                    current-index <=> root.indent-index;
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Button { text: @tr("About"); clicked => { root.show-about(); } }
+        Rectangle { horizontal-stretch: 1; }
+        Button { text: @tr("Close"); primary: true; clicked => { root.dismiss(); } }
+    }
+}
+
+// Opened from the preferences dialog; closing it goes back there.
+component About inherits Dialog {
+    in property <string> version;
+    callback open-website();
+
+    AboutCard {
+        icon: @image-url("../../../packaging/io.github.evandro777.FastDB.svg");
+        name: "FastDB";
+        version: root.version;
+        description: @tr("A light database client for MariaDB, MySQL and SQLite, built with Rust and Slint.");
+        url: "github.com/evandro777/FastDB";
+        link-clicked(_) => { root.open-website(); }
+        close => { root.dismiss(); }
+    }
+}
+
+export component Main inherits Window {
+    in property <string> version;
+    in-out property <bool> settings-open: false;
+    in-out property <bool> about-open: false;
+    in-out property <bool> connect-open: false;
+    in-out property <bool> confirm-open: false;
+    in-out property <bool> apply-open: false;
+    // The big editor for a long or multi-line cell: which cell, its column's name and the text.
+    in-out property <bool> cell-open: false;
+    in-out property <int> cell-row: 0;
+    in-out property <int> cell-col: 0;
+    in-out property <string> cell-title;
+    in-out property <string> cell-text;
+    in-out property <bool> rename-open: false;
+    in-out property <string> rename-text;
+    out property <bool> any-dialog: root.settings-open || root.about-open || root.connect-open || root.confirm-open || root.apply-open || root.cell-open || root.rename-open || root.closed-tabs-open || root.params-open;
+    // The values asked for the `:name` parameters of a run.
+    in-out property <bool> params-open: false;
+    in property <[Param]> params;
+    callback param-edited(int, string);
+    callback params-run();
+    callback params-dismissed();
+    // Ctrl+F / Ctrl+H.
+    in-out property <bool> find-open: false;
+    in property <bool> find-replacing;
+    in property <bool> find-missing;
+    in property <int> find-index;
+    in property <int> find-total;
+    in property <string> find-seed;
+    // Bumped to give the open find box the keyboard again.
+    in-out property <int> find-focus;
+    in property <[SelRect]> matches <=> editor.matches;
+    callback find-changed(string);
+    callback find-step(bool);
+    callback find-replace(string);
+    callback find-replace-all(string);
+    callback find-dismiss();
+    // The sidebar's width in logical pixels; dragging its edge changes it, and it is saved on exit.
+    in-out property <float> sidebar-width: 280;
+    // Which connection the sidebar shows (an index into `conn-names`).
+    in-out property <int> side-index: 0;
+    callback side-changed(int);
+    callback side-refresh();
+    callback manage-add();
+    callback manage-edit(int);
+    callback manage-delete(int);
+    // 0 follows the system, 1 light, 2 dark (settings.theme).
+    in-out property <int> color-scheme-index: 0;
+    // 0 follows the system, 1 English, 2 Português (settings.language).
+    in-out property <int> language-index: 0;
+    in-out property <int> indent-index: 1;
+
+    // The sidebar.
+    in property <[TreeRow]> tree;
+    // The query tabs.
+    in property <[TabInfo]> tabs;
+    in property <int> active-tab: 0;
+    // The connections (for the sidebar selector) and the database chosen in the active tab.
+    in property <[string]> conn-names;
+    in property <[string]> db-names;
+    in-out property <int> db-index: 0;
+    in property <bool> running: false;
+
+    // The editor: Rust owns the text, caret and selection; these are what it draws.
+    in property <[Span]> spans <=> editor.spans;
+    in property <[SelRect]> selection <=> editor.selection;
+    in property <[CompletionItem]> suggestions;
+    in property <bool> suggestions-open;
+    in property <int> suggestion-index;
+    in property <int> total-rows <=> editor.total-rows;
+    in property <int> caret-row <=> editor.caret-row;
+    in property <int> caret-col <=> editor.caret-col;
+    in property <string> font-family <=> editor.font-family;
+    out property <int> cols <=> editor.cols;
+    out property <int> first-row <=> editor.first-row;
+    out property <int> visible-rows <=> editor.visible-rows;
+    out property <length> scroll <=> editor.scroll;
+    callback key(string, bool, bool, bool) -> bool;
+    callback typed(string);
+    callback format-sql();
+    callback completion-choose(int);
+    callback mouse(int, int, int, bool);
+    callback layout-changed();
+    public function focus-editor() { editor.focus-editor(); }
+    public function paste() { editor.paste(); }
+    public function copy-text(t: string) { editor.copy-text(t); }
+    public function reveal() { editor.reveal(); }
+    public function scroll-to(y: length) { editor.scroll-to(y); }
+
+    // The result: 0 nothing run yet, 1 rows, 2 a message (rows affected), 3 an error.
+    in property <int> result-kind: 0;
+    in property <[GridColumn]> columns;
+    in property <[GridRow]> rows;
+    in property <length> grid-width;
+    in property <bool> editable: false;
+    in property <string> message;
+    in property <string> error;
+    in property <string> status-left;
+    in property <string> status-right;
+    in property <string> readonly-note;
+    in property <int> pending-count: 0;
+    // Scrolls the grid to a row when `reveal-seq` changes (a new row at the end can be out of sight).
+    in property <int> reveal-row: 0;
+    in property <int> reveal-seq: 0;
+
+    // The connection dialog, the confirm question and the Apply preview.
+    in-out property <bool> connect-editing: false;
+    in-out property <string> c-name;
+    in-out property <int> c-kind: 0;
+    in-out property <string> c-host: "127.0.0.1";
+    in-out property <string> c-port: "3306";
+    in-out property <string> c-user;
+    in-out property <string> c-password;
+    in-out property <string> c-database;
+    in-out property <string> c-path;
+    in property <bool> c-has-password;
+    in-out property <bool> c-forget-password;
+    in property <bool> c-testing;
+    in property <string> c-test-message;
+    in property <bool> c-test-ok;
+    in property <string> confirm-title;
+    in property <string> confirm-body;
+    in property <string> confirm-label;
+    in property <bool> confirm-info: false;
+    in property <bool> confirm-close-default: false;
+    in-out property <bool> closed-tabs-open: false;
+    in property <[ClosedTabInfo]> closed-tabs;
+    in property <string> apply-sql;
+    in property <int> apply-count;
+    in property <bool> apply-deletes;
+
+    // A worker thread has an answer waiting; the grammars have finished loading.
+    callback thread-event();
+    callback grammars-ready();
+    callback open-website();
+    callback theme-changed(int);
+    callback language-changed(int);
+    callback indent-changed(int);
+    callback new-tab();
+    callback switch-tab(int);
+    callback close-tab(int);
+    callback rename-tab(int);
+    callback rename-save(string);
+    callback rename-dismissed();
+    callback reopen-closed-tab(int);
+    callback db-changed(int);
+    callback run(bool);
+    callback stop();
+    callback export-csv();
+    callback tree-clicked(int);
+    callback tree-opened(int);
+    callback tree-action(int, int);
+    callback cell-edited(int, int, string);
+    callback cell-typing(int, int, string);
+    callback cell-typing-done();
+    in property <int> grid-key;
+    callback edit-start(int, int) -> bool;
+    callback set-null(int, int);
+    callback delete-row(int);
+    callback copy-cell(int, int);
+    callback add-row();
+    callback discard();
+    callback apply-request();
+    callback apply-confirm();
+    callback connect-save();
+    callback connect-test();
+    callback connect-choose-file();
+    callback confirm-accepted();
+    callback confirm-dismissed();
+    // The window-wide shortcuts: Ctrl+Enter, Ctrl+N/T, Ctrl+W, Ctrl+Tab, Esc.
+    callback app-key(string, bool, bool, bool) -> bool;
+    title: "FastDB";
+
+    // Palette.color-scheme is the only palette property an app can set; the colours follow the system accent.
+    function apply-theme() {
+        Palette.color-scheme = root.color-scheme-index == 1 ? ColorScheme.light
+            : root.color-scheme-index == 2 ? ColorScheme.dark : ColorScheme.unknown;
+    }
+    init => {
+        root.apply-theme();
+        editor.focus-editor();
+    }
+    changed color-scheme-index => {
+        root.apply-theme();
+        root.theme-changed(root.color-scheme-index);
+    }
+    changed language-index => { root.language-changed(root.language-index); }
+    changed indent-index => { root.indent-changed(root.indent-index); }
+
+    private property <length> tab-width: 176px;
+    // Keeps the active tab inside the strip (Ctrl+Tab can land on one scrolled out of sight).
+    changed active-tab => {
+        if root.active-tab * root.tab-width < -tabs-flick.content-x {
+            tabs-flick.content-x = -root.active-tab * root.tab-width;
+        } else if (root.active-tab + 1) * root.tab-width > -tabs-flick.content-x + tabs-flick.width {
+            tabs-flick.content-x = tabs-flick.width - (root.active-tab + 1) * root.tab-width;
+        }
+    }
+
+    // The window's shortcuts are taken before the focused widget sees the key, but only while no dialog is open.
+    FocusScope {
+        capture-key-pressed(event) => {
+            if root.any-dialog { return reject; }
+            return root.app-key(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt) ? accept : reject;
+        }
+
+        HorizontalLayout {
+            // The sidebar: connections and what is in them.
+            Rectangle {
+                width: root.sidebar-width * 1px;
+                background: Palette.alternate-background;
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        padding-left: 8px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        Image {
+                            source: @image-url("../../../packaging/io.github.evandro777.FastDB.svg");
+                            width: 24px;
+                            height: 24px;
+                        }
+                        Text { text: "FastDB"; font-weight: Family.section-weight; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; }
+                        // The burger: opens the preferences dialog (Appearance, Language, About).
+                        MenuButton {
+                            label: @tr("Preferences");
+                            clicked => { root.settings-open = true; }
+                        }
+                    }
+                    // Which connection the tree shows: one at a time. Manage adds, edits and deletes them.
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            enabled: root.conn-names.length > 0;
+                            model: root.conn-names;
+                            current-index <=> root.side-index;
+                            selected(_) => { root.side-changed(root.side-index); }
+                        }
+                        IconButton {
+                            glyph: @image-url("icons/refresh.svg");
+                            label: @tr("Reload the databases");
+                            clicked => { root.side-refresh(); }
+                        }
+                        // A menu on the connection shown: edit it, delete it, or add another.
+                        Rectangle {
+                            horizontal-stretch: 0;
+                            width: Family.control-height;
+                            manage-menu := ContextMenuArea {
+                                Menu {
+                                    MenuItem {
+                                        title: @tr("Edit connection");
+                                        enabled: root.conn-names.length > 0;
+                                        activated => { root.manage-edit(root.side-index); }
+                                    }
+                                    MenuItem {
+                                        title: @tr("Delete connection");
+                                        enabled: root.conn-names.length > 0;
+                                        activated => { root.manage-delete(root.side-index); }
+                                    }
+                                    MenuSeparator { }
+                                    MenuItem { title: @tr("Add connection"); activated => { root.manage-add(); } }
+                                }
+                                IconButton {
+                                    x: 0px;
+                                    y: 0px;
+                                    glyph: @image-url("icons/more.svg");
+                                    label: @tr("Manage connections");
+                                    clicked => { manage-menu.show({ x: 0px, y: parent.height }); }
+                                }
+                            }
+                        }
+                    }
+                    if root.tree.length == 0: VerticalLayout {
+                        vertical-stretch: 1;
+                        alignment: start;
+                        padding: 8px;
+                        spacing: 12px;
+                        Text {
+                            text: root.conn-names.length == 0 ? @tr("No connections yet.") : @tr("Nothing to show yet.");
+                            color: Family.muted;
+                            wrap: word-wrap;
+                            min-width: 0px;
+                        }
+                        if root.conn-names.length == 0: Button {
+                            text: @tr("Add connection");
+                            primary: true;
+                            clicked => { root.manage-add(); }
+                        }
+                    }
+                    if root.tree.length > 0: Tree {
+                        vertical-stretch: 1;
+                        rows: root.tree;
+                        clicked(i) => { root.tree-clicked(i); }
+                        opened(i) => { root.tree-opened(i); }
+                        action(i, a) => { root.tree-action(i, a); }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                // The query tabs: one editor and its results each, with a + to open another.
+                Rectangle {
+                    height: 32px;
+                    Rectangle { y: parent.height - 1px; height: 1px; background: Palette.border; }
+                    HorizontalLayout {
+                        tabs-flick := Flickable {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            interactive: false;
+                            content-width: root.tabs.length * root.tab-width;
+                            for tab[i] in root.tabs: Rectangle {
+                                x: i * root.tab-width;
+                                width: root.tab-width;
+                                height: tabs-flick.height;
+                                ContextMenuArea {
+                                    Menu {
+                                        MenuItem { title: @tr("Rename tab"); activated => { root.rename-tab(i); } }
+                                    }
+                                    TabItem {
+                                        width: parent.width - 24px;
+                                        height: parent.height;
+                                        title: tab.title;
+                                        active: i == root.active-tab;
+                                        // A tab with edits not yet applied shows the marker, so closing it is not a surprise.
+                                        dot: tab.pending || tab.busy;
+                                        dot-color: tab.pending ? Family.warning : Family.info;
+                                        middle-clicked => {
+                                            root.close-tab(i);
+                                            editor.focus-editor();
+                                        }
+                                        clicked => {
+                                            root.switch-tab(i);
+                                            editor.focus-editor();
+                                        }
+                                    }
+                                    CloseButton {
+                                        x: parent.width - 26px;
+                                        y: 2px;
+                                        width: 24px;
+                                        height: 28px;
+                                        label: @tr("Close tab");
+                                        clicked => {
+                                            root.close-tab(i);
+                                            editor.focus-editor();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        IconButton {
+                            glyph: @image-url("icons/plus.svg");
+                            label: @tr("New query tab (Ctrl+N)");
+                            height: 32px;
+                            clicked => {
+                                root.new-tab();
+                                editor.focus-editor();
+                            }
+                        }
+                        IconButton {
+                            glyph: @image-url("icons/history.svg");
+                            label: @tr("Closed tabs");
+                            height: 32px;
+                            clicked => { root.closed-tabs-open = true; }
+                        }
+                    }
+                }
+
+                // Where this tab runs, and the actions on it.
+                HorizontalLayout {
+                    padding: 8px;
+                    spacing: 8px;
+                    ComboBox {
+                        width: 160px;
+                        enabled: root.db-names.length > 0;
+                        model: root.db-names;
+                        current-index <=> root.db-index;
+                        selected(_) => { root.db-changed(root.db-index); }
+                    }
+                    Button {
+                        text: @tr("Run");
+                        icon: @image-url("icons/play.svg");
+                        primary: true;
+                        enabled: !root.running && root.db-names.length > 0;
+                        clicked => {
+                            root.run(false);
+                            editor.focus-editor();
+                        }
+                    }
+                    Button {
+                        text: @tr("Stop");
+                        icon: @image-url("icons/square.svg");
+                        enabled: root.running;
+                        clicked => {
+                            root.stop();
+                            editor.focus-editor();
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    IconButton {
+                        glyph: @image-url("icons/download.svg");
+                        label: @tr("Export result as CSV");
+                        clicked => { root.export-csv(); }
+                    }
+                }
+
+                if root.find-open: FindBar {
+                    replacing: root.find-replacing;
+                    missing: root.find-missing;
+                    index: root.find-index;
+                    total: root.find-total;
+                    seed: root.find-seed;
+                    focus-seq: root.find-focus;
+                    query-changed(q) => { root.find-changed(q); }
+                    step(forward) => { root.find-step(forward); }
+                    replace(with) => { root.find-replace(with); }
+                    replace-all(with) => { root.find-replace-all(with); }
+                    dismiss => { root.find-dismiss(); }
+                }
+
+                // The editor above, the result below, and a bar between them to drag.
+                area := Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 0px;
+                    private property <float> split: 0.4;
+                    private property <length> editor-h: max(80px, min(self.height - 120px, self.height * self.split));
+                    Rectangle {
+                        y: 0px;
+                        height: area.editor-h;
+                        background: Palette.background;
+                        clip: true;
+                        editor := Editor {
+                            font-size: 14px;
+                            finding: root.find-open;
+                            suggestions: root.suggestions;
+                            suggestions-open: root.suggestions-open;
+                            suggestion-index: root.suggestion-index;
+                            key(text, ctrl, shift, alt) => { return root.key(text, ctrl, shift, alt); }
+                            typed(t) => { root.typed(t); }
+                            format-sql => { root.format-sql(); editor.focus-editor(); }
+                            completion-choose(i) => { root.completion-choose(i); editor.focus-editor(); }
+                            mouse(kind, row, col, shift) => { root.mouse(kind, row, col, shift); }
+                            layout-changed => { root.layout-changed(); }
+                        }
+                    }
+                    Rectangle {
+                        y: area.editor-h;
+                        height: 7px;
+                        background: Palette.alternate-background;
+                        Rectangle { y: 0px; height: 1px; background: Palette.border; }
+                        Rectangle { y: parent.height - 1px; height: 1px; background: Palette.border; }
+                        property <length> grab;
+                        TouchArea {
+                            mouse-cursor: row-resize;
+                            pointer-event(e) => { if e.kind == PointerEventKind.down { parent.grab = self.mouse-y; } }
+                            moved => {
+                                if self.pressed {
+                                    area.split = max(0.1, min(0.85, (self.absolute-position.y + self.mouse-y - parent.grab - area.absolute-position.y) / area.height));
+                                }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        y: area.editor-h + 7px;
+                        height: parent.height - self.y;
+                        clip: true;
+                        if root.result-kind == 1: Grid {
+                            columns: root.columns;
+                            rows: root.rows;
+                            content-width: root.grid-width;
+                            editable: root.editable;
+                            reveal-row: root.reveal-row;
+                            reveal-seq: root.reveal-seq;
+                            cell-edited(r, c, t) => { root.cell-edited(r, c, t); }
+                            grid-key: root.grid-key;
+                            cell-typing(r, c, t) => { root.cell-typing(r, c, t); }
+                            cell-typing-done => { root.cell-typing-done(); }
+                            edit-start(r, c) => { return root.edit-start(r, c); }
+                            set-null(r, c) => { root.set-null(r, c); }
+                            delete-row(r) => { root.delete-row(r); }
+                            copy-cell(r, c) => { root.copy-cell(r, c); }
+                        }
+                        if root.result-kind == 1 && root.rows.length == 0: Text {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            text: @tr("No rows");
+                            color: Family.muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if root.result-kind == 2: VerticalLayout {
+                            padding: 16px;
+                            alignment: start;
+                            Text { text: root.message; font-size: Family.title; font-weight: Family.section-weight; wrap: word-wrap; min-width: 0px; }
+                        }
+                        if root.result-kind == 3: HorizontalLayout {
+                            padding: 16px;
+                            spacing: 8px;
+                            alignment: start;
+                            VerticalLayout { alignment: start; padding-top: 3px; AlertIcon { tone: Family.danger; } }
+                            // Read-only TextInput: the error can be selected and copied.
+                            TextInput {
+                                text: root.error;
+                                read-only: true;
+                                wrap: word-wrap;
+                                color: Family.danger;
+                                font-size: Family.body;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                            }
+                        }
+                        if root.result-kind == 0: VerticalLayout {
+                            padding: 16px;
+                            alignment: start;
+                            Text { text: @tr("Ctrl+Enter runs the statement under the cursor. Ctrl+Shift+Enter runs them all."); color: Family.muted; wrap: word-wrap; min-width: 0px; }
+                        }
+                        if root.running: Rectangle {
+                            background: Palette.background.with-alpha(0.7);
+                            TouchArea { }
+                            Text { text: Tr.running(); horizontal-alignment: center; vertical-alignment: center; font-weight: Family.section-weight; }
+                        }
+                    }
+                }
+
+                // The status bar: what happened on the left, what to do about edits on the right.
+                Rectangle {
+                    height: 40px;
+                    Rectangle { x: 0px; y: 0px; height: 1px; background: Palette.border; }
+                    // Only the spacer stretches: a Rectangle-based button would otherwise take its share of the space.
+                    // The vertical padding keeps Apply at the 32 px of every other control, not the bar's height.
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 8px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        spacing: 12px;
+                        Text {
+                            text: root.status-left;
+                            vertical-alignment: center;
+                            font-size: Family.caption;
+                            overflow: elide;
+                            horizontal-stretch: 0;
+                        }
+                        Text {
+                            text: root.status-right;
+                            color: Family.muted;
+                            vertical-alignment: center;
+                            font-size: Family.caption;
+                            horizontal-stretch: 0;
+                        }
+                        Text {
+                            text: root.readonly-note;
+                            color: Family.muted;
+                            vertical-alignment: center;
+                            font-size: Family.caption;
+                            overflow: elide;
+                            horizontal-stretch: 0;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.pending-count > 0: Text {
+                            text: Tr.pending(root.pending-count);
+                            color: Family.warning;
+                            font-weight: Family.section-weight;
+                            vertical-alignment: center;
+                            horizontal-stretch: 0;
+                        }
+                        if root.editable: GhostButton {
+                            text: @tr("Add row");
+                            plus: true;
+                            horizontal-stretch: 0;
+                            clicked => { root.add-row(); }
+                        }
+                        if root.pending-count > 0: GhostButton {
+                            text: @tr("Discard");
+                            horizontal-stretch: 0;
+                            clicked => { root.discard(); }
+                        }
+                        if root.pending-count > 0: Button {
+                            text: @tr("Apply…");
+                            primary: true;
+                            horizontal-stretch: 0;
+                            clicked => { root.apply-request(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // The edge of the sidebar: drag it to resize, double-click it to go back to the usual width. An 8 px strip
+        // centered on the line, over the layout.
+        Divider {
+            x: root.sidebar-width * 1px - 4px;
+            y: 0px;
+            width: 8px;
+            height: root.height;
+            label: @tr("Resize the sidebar");
+            position: root.sidebar-width * 1px;
+            resize(value) => { root.sidebar-width = max(220, min(value / 1px, (root.width - 400px) / 1px)); }
+            reset => { root.sidebar-width = 280; }
+        }
+    }
+
+    // Last children, outside the layout, so they draw on top.
+    if root.settings-open: SettingsDialog {
+        width: root.width;
+        height: root.height;
+        color-scheme-index <=> root.color-scheme-index;
+        language-index <=> root.language-index;
+        indent-index <=> root.indent-index;
+        dismiss => {
+            root.settings-open = false;
+            editor.focus-editor();
+        }
+        show-about => {
+            root.settings-open = false;
+            root.about-open = true;
+        }
+    }
+    // Closing About returns to Preferences: re-creating the dialog gives its keys focus back, so Esc keeps working.
+    if root.about-open: About {
+        width: root.width;
+        height: root.height;
+        version: root.version;
+        dismiss => {
+            root.about-open = false;
+            root.settings-open = true;
+        }
+        open-website => { root.open-website(); }
+    }
+    if root.connect-open: ConnectDialog {
+        width: root.width;
+        height: root.height;
+        editing: root.connect-editing;
+        name <=> root.c-name;
+        kind-index <=> root.c-kind;
+        host <=> root.c-host;
+        port <=> root.c-port;
+        user <=> root.c-user;
+        password <=> root.c-password;
+        database <=> root.c-database;
+        path <=> root.c-path;
+        has-saved-password: root.c-has-password;
+        forget-password <=> root.c-forget-password;
+        testing: root.c-testing;
+        test-message: root.c-test-message;
+        test-ok: root.c-test-ok;
+        save => { root.connect-save(); }
+        test => { root.connect-test(); }
+        choose-file => { root.connect-choose-file(); }
+        dismiss => {
+            root.connect-open = false;
+            editor.focus-editor();
+        }
+    }
+    if root.cell-open: CellDialog {
+        width: root.width;
+        height: root.height;
+        title: root.cell-title;
+        text <=> root.cell-text;
+        save => {
+            root.cell-open = false;
+            root.cell-edited(root.cell-row, root.cell-col, root.cell-text);
+            editor.focus-editor();
+        }
+        dismiss => {
+            root.cell-open = false;
+            editor.focus-editor();
+        }
+    }
+    if root.apply-open: ApplyDialog {
+        width: root.width;
+        height: root.height;
+        sql: root.apply-sql;
+        count: root.apply-count;
+        deletes: root.apply-deletes;
+        confirm => {
+            root.apply-open = false;
+            root.apply-confirm();
+            editor.focus-editor();
+        }
+        dismiss => {
+            root.apply-open = false;
+            editor.focus-editor();
+        }
+    }
+    if root.params-open: ParamsDialog {
+        width: root.width;
+        height: root.height;
+        params: root.params;
+        edited(i, value) => { root.param-edited(i, value); }
+        run => {
+            root.params-open = false;
+            editor.focus-editor();
+            root.params-run();
+        }
+        dismiss => {
+            root.params-open = false;
+            root.params-dismissed();
+            editor.focus-editor();
+        }
+    }
+    // Last, so the quit question is never hidden under another dialog.
+    if root.confirm-open: ConfirmDialog {
+        width: root.width;
+        height: root.height;
+        title: root.confirm-title;
+        body: root.confirm-body;
+        confirm-label: root.confirm-label;
+        info: root.confirm-info;
+        confirm-default: root.confirm-close-default;
+        confirm => {
+            root.confirm-open = false;
+            root.confirm-accepted();
+            editor.focus-editor();
+        }
+        dismiss => {
+            root.confirm-open = false;
+            root.confirm-dismissed();
+            editor.focus-editor();
+        }
+    }
+    if root.closed-tabs-open: ClosedTabsDialog {
+        width: root.width;
+        height: root.height;
+        tabs: root.closed-tabs;
+        reopen(i) => {
+            root.closed-tabs-open = false;
+            root.reopen-closed-tab(i);
+            editor.focus-editor();
+        }
+        dismiss => {
+            root.closed-tabs-open = false;
+            editor.focus-editor();
+        }
+    }
+    if root.rename-open: RenameDialog {
+        width: root.width;
+        height: root.height;
+        name <=> root.rename-text;
+        save(name) => {
+            root.rename-open = false;
+            root.rename-save(name);
+            editor.focus-editor();
+        }
+        dismiss => {
+            root.rename-open = false;
+            root.rename-dismissed();
+            editor.focus-editor();
+        }
+    }
+}

@@ -1,0 +1,420 @@
+// Dialogs are in-window overlays (the last children of `Main`), not second windows: closing Main always ends the app and
+// scripts/ui-snapshot.sh can capture them. `Dialog` is the shared shell; each dialog below puts its content inside.
+import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, TextEdit } from "std-widgets.slint";
+import { Family } from "family.slint";
+import { PrefRow } from "about.slint";
+import { AlertIcon, DangerButton, Icon, IconButton } from "controls.slint";
+
+// The shell: dim background, Esc, a Tab trap, and a card capped to the window height.
+export component Dialog inherits Rectangle {
+    in property <length> card-width: Family.dialog-width;
+    // Keeps Tab from moving focus to the widgets hidden behind the overlay. A dialog with a form turns it off, because
+    // swallowing Tab also stops it moving from one field to the next.
+    in property <bool> trap-tab: true;
+    // A dialog whose content takes the keyboard itself (a text box) turns this off.
+    in property <bool> focus-keys: true;
+    // A click outside would throw away what was typed.
+    in property <bool> keep-open: false;
+    in property <bool> enter-confirms: false;
+    callback dismiss();
+    callback default-action();
+    background: Family.scrim;
+    init => { if root.focus-keys { keys.focus(); } }
+
+    // Swallows clicks so nothing behind the overlay is reachable; a click outside the card closes it.
+    TouchArea { clicked => { if !root.keep-open { root.dismiss(); } } }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.dismiss();
+                return accept;
+            }
+            if root.trap-tab && (event.text == Key.Tab || event.text == Key.Backtab) {
+                return accept;
+            }
+            if root.enter-confirms && event.text == Key.Return {
+                root.default-action();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    Rectangle {
+        width: min(root.card-width, parent.width - 32px);
+        height: min(box.preferred-height, parent.height - 32px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Palette.background;
+        border-radius: Family.radius;
+        border-width: 1px;
+        border-color: Palette.border;
+        TouchArea { }
+        box := VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            @children
+        }
+    }
+}
+
+// A cell with long or multi-line text, edited in a text box of its own. Save puts the text back in the cell; the
+// grid still only marks it as changed, and nothing is written before Apply.
+export component CellDialog inherits Dialog {
+    in property <string> title;
+    in-out property <string> text;
+    callback save();
+    card-width: 760px;
+    focus-keys: false;
+    // Once the text differs, only Save or Cancel close it.
+    property <string> original;
+    keep-open: root.text != root.original;
+    init => { root.original = root.text; }
+
+    Text { text: root.title; font-size: Family.page-title; font-weight: Family.page-weight; overflow: elide; }
+    // Esc is taken before the text box sees it (the shell's own handler is not an ancestor of the box).
+    FocusScope {
+        preferred-height: 380px;
+        capture-key-pressed(event) => {
+            if event.modifiers.control && event.text == Key.Return {
+                root.save();
+                return accept;
+            }
+            if event.text == Key.Escape {
+                if !root.keep-open { root.dismiss(); }
+                return accept;
+            }
+            return reject;
+        }
+        box := TextEdit {
+            width: parent.width;
+            height: parent.height;
+            text <=> root.text;
+            wrap: word-wrap;
+            font-size: Family.body;
+            init => { self.focus(); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle { horizontal-stretch: 1; }
+        Button { text: @tr("Cancel"); clicked => { root.dismiss(); } }
+        Button { text: @tr("Save"); primary: true; clicked => { root.save(); } }
+    }
+}
+
+export component RenameDialog inherits Dialog {
+    in-out property <string> name;
+    callback save(string);
+    card-width: 420px;
+    trap-tab: false;
+
+    Text { text: @tr("Rename tab"); font-size: Family.page-title; font-weight: Family.page-weight; }
+    name-field := LineEdit {
+        width: parent.width;
+        text <=> root.name;
+        placeholder-text: @tr("Tab name");
+        accepted => { root.save(root.name); }
+        init => { self.focus(); }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle { horizontal-stretch: 1; }
+        Button { text: @tr("Cancel"); clicked => { root.dismiss(); } }
+        Button { text: @tr("Save"); primary: true; clicked => { root.save(root.name); } }
+    }
+}
+
+export struct Param { name: string, value: string }
+
+// One field per `:name` of the statements about to run. The value is put in the SQL as typed.
+export component ParamsDialog inherits Dialog {
+    in property <[Param]> params;
+    callback edited(int, string);
+    callback run();
+    card-width: 480px;
+    trap-tab: false;
+    focus-keys: false;
+    keep-open: true;
+    // Esc and Ctrl+Enter from whichever field or button has the keyboard.
+    FocusScope {
+        capture-key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.dismiss();
+                return accept;
+            }
+            if event.modifiers.control && event.text == Key.Return {
+                root.run();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            spacing: 12px;
+            Text { text: @tr("Parameters"); font-size: Family.page-title; font-weight: Family.page-weight; }
+            Text { text: @tr("Written into the SQL as typed: put quotes around text."); color: Family.muted; wrap: word-wrap; min-width: 0px; }
+            ScrollView {
+                preferred-height: min(320px, root.params.length * 40px);
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 8px;
+                    for param[i] in root.params: HorizontalLayout {
+                        height: Family.control-height;
+                        spacing: 8px;
+                        // Room for the scroll bar.
+                        padding-right: 12px;
+                        Text {
+                            text: ":" + param.name;
+                            width: 140px;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            accessible-label: param.name;
+                            text: param.value;
+                            edited(value) => { root.edited(i, value); }
+                            accepted => { root.run(); }
+                            init => { if i == 0 { self.focus(); } }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                Button { text: @tr("Cancel"); clicked => { root.dismiss(); } }
+                Button { text: @tr("Run"); primary: true; clicked => { root.run(); } }
+            }
+        }
+    }
+}
+
+// Adds or edits a saved connection. The password is never shown again once saved; leaving the field empty on an
+// existing connection keeps the saved one.
+export component ConnectDialog inherits Dialog {
+    in property <bool> editing;
+    in-out property <string> name;
+    // 0 MariaDB, 1 MySQL, 2 SQLite (the order of `Kind::ALL`).
+    in-out property <int> kind-index: 0;
+    in-out property <string> host: "127.0.0.1";
+    in-out property <string> port: "3306";
+    in-out property <string> user;
+    in-out property <string> password;
+    in-out property <string> database;
+    in-out property <string> path;
+    in property <bool> has-saved-password;
+    in-out property <bool> forget-password;
+    in property <bool> testing;
+    // The outcome of Test: empty until tried.
+    in property <string> test-message;
+    in property <bool> test-ok;
+    callback save();
+    callback test();
+    callback choose-file();
+    card-width: 460px;
+    trap-tab: false;
+
+    property <bool> server: root.kind-index != 2;
+
+    Text {
+        text: root.editing ? @tr("Edit connection") : @tr("New connection");
+        font-size: Family.page-title;
+        font-weight: Family.page-weight;
+    }
+    ScrollView {
+        preferred-height: fields.preferred-height;
+        fields := VerticalLayout {
+            alignment: start;
+            spacing: 12px;
+            PrefRow { label: @tr("Name"); LineEdit { width: Family.control-width + 60px; text <=> root.name; placeholder-text: root.server ? root.host : @tr("My database"); } }
+            PrefRow {
+                label: @tr("Type");
+                ComboBox {
+                    width: Family.control-width + 60px;
+                    model: ["MariaDB", "MySQL", "SQLite"];
+                    current-index <=> root.kind-index;
+                    // Picking a server engine fills an empty port; one the person typed is never replaced.
+                    selected(_) => { if root.port == "" && root.kind-index != 2 { root.port = "3306"; } }
+                }
+            }
+            if root.server: PrefRow { label: @tr("Host"); LineEdit { width: Family.control-width + 60px; text <=> root.host; } }
+            if root.server: PrefRow { label: @tr("Port"); LineEdit { width: Family.control-width + 60px; text <=> root.port; input-type: InputType.number; } }
+            if root.server: PrefRow { label: @tr("User"); LineEdit { width: Family.control-width + 60px; text <=> root.user; } }
+            if root.server: PrefRow {
+                label: @tr("Password");
+                LineEdit {
+                    width: Family.control-width + 60px;
+                    text <=> root.password;
+                    input-type: InputType.password;
+                    placeholder-text: root.has-saved-password ? @tr("Unchanged") : "";
+                    enabled: !root.forget-password;
+                }
+            }
+            if root.server && root.has-saved-password: PrefRow {
+                label: "";
+                CheckBox { text: @tr("Remove saved password"); checked <=> root.forget-password; }
+            }
+            if root.server: PrefRow {
+                label: @tr("Database");
+                LineEdit { width: Family.control-width + 60px; text <=> root.database; placeholder-text: @tr("All databases"); }
+            }
+            if !root.server: PrefRow {
+                label: @tr("File");
+                HorizontalLayout {
+                    width: Family.control-width + 60px;
+                    spacing: 4px;
+                    LineEdit { text <=> root.path; horizontal-stretch: 1; }
+                    IconButton { glyph: @image-url("icons/folder.svg"); label: @tr("Choose file"); clicked => { root.choose-file(); } }
+                }
+            }
+            if root.test-message != "": HorizontalLayout {
+                spacing: 8px;
+                if !root.test-ok: AlertIcon { tone: Family.danger; y: 2px; }
+                if root.test-ok: Icon { source: @image-url("icons/circle-check.svg"); tone: Family.success; width: 16px; height: 16px; }
+                Text {
+                    text: root.test-message;
+                    color: root.test-ok ? Family.success : Family.danger;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Button { text: root.testing ? @tr("Testing…") : @tr("Test"); enabled: !root.testing; clicked => { root.test(); } }
+        Rectangle { horizontal-stretch: 1; }
+        Button { text: @tr("Cancel"); clicked => { root.dismiss(); } }
+        Button { text: @tr("Save"); primary: true; clicked => { root.save(); } }
+    }
+}
+
+// A question with one dangerous answer. `danger` makes the confirming button red, never the accent (it can be green).
+export component ConfirmDialog inherits Dialog {
+    in property <string> title;
+    in property <string> body;
+    in property <string> confirm-label;
+    // A message with only an OK, not a question.
+    in property <bool> info: false;
+    in property <bool> confirm-default: false;
+    callback confirm();
+    enter-confirms: root.confirm-default;
+    default-action => { root.confirm(); }
+
+    Text { text: root.title; font-size: Family.page-title; font-weight: Family.page-weight; wrap: word-wrap; }
+    Text { text: root.body; wrap: word-wrap; min-width: 0px; color: root.info ? Palette.foreground : Family.muted; }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        if !root.info: Button { text: @tr("Cancel"); clicked => { root.dismiss(); } }
+        if !root.info: DangerButton { text: root.confirm-label; clicked => { root.confirm(); } }
+        if root.info: Button { text: root.confirm-label; primary: true; clicked => { root.confirm(); } }
+    }
+}
+
+export struct ClosedTabInfo { history-index: int, title: string, connection: string, database: string }
+
+export component ClosedTabsDialog inherits Dialog {
+    in property <[ClosedTabInfo]> tabs;
+    callback reopen(int);
+    card-width: 520px;
+    trap-tab: false;
+
+    Text { text: @tr("Closed tabs"); font-size: Family.page-title; font-weight: Family.page-weight; }
+    if root.tabs.length == 0: Text { text: @tr("No closed tabs"); color: Family.muted; }
+    if root.tabs.length > 0: ScrollView {
+        preferred-height: min(320px, root.tabs.length * 48px);
+        VerticalLayout {
+            alignment: start;
+            spacing: 2px;
+            for tab in root.tabs: row := FocusScope {
+                accessible-role: button;
+                accessible-label: "\{tab.title}, \{tab.connection}, \{tab.database}";
+                accessible-action-default => { root.reopen(tab.history-index); }
+                preferred-height: 46px;
+                key-pressed(event) => {
+                    if event.text == Key.Return || event.text == " " {
+                        root.reopen(tab.history-index);
+                        return accept;
+                    }
+                    return reject;
+                }
+                Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    background: row-touch.has-hover ? Palette.foreground.with-alpha(0.08) : transparent;
+                    VerticalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 2px;
+                        Text { text: tab.title; color: Palette.foreground; overflow: elide; }
+                        Text { text: "\{tab.connection} / \{tab.database}"; color: Family.muted; font-size: Family.caption; overflow: elide; }
+                    }
+                }
+                row-touch := TouchArea {
+                    width: parent.width;
+                    height: parent.height;
+                    mouse-cursor: pointer;
+                    clicked => { row.focus(); root.reopen(tab.history-index); }
+                }
+                if row.has-focus: Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    border-width: 2px;
+                    border-color: Palette.accent-background;
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle { horizontal-stretch: 1; }
+        Button { text: @tr("Close"); primary: true; clicked => { root.dismiss(); } }
+    }
+}
+
+// What Apply is about to run, written out, before it runs. `deletes` turns the button red.
+export component ApplyDialog inherits Dialog {
+    in property <string> sql;
+    in property <int> count;
+    in property <bool> deletes;
+    in property <string> font-family;
+    callback confirm();
+    card-width: 560px;
+
+    Text {
+        text: root.count == 1 ? @tr("Apply 1 change?") : @tr("Apply {} changes?", root.count);
+        font-size: Family.page-title;
+        font-weight: Family.page-weight;
+    }
+    Text { text: @tr("These statements run together. If one fails, none of them is kept."); wrap: word-wrap; min-width: 0px; color: Family.muted; }
+    FocusScope {
+        preferred-height: 220px;
+        capture-key-pressed(event) => {
+            if event.modifiers.control && event.text == Key.Return {
+                root.confirm();
+                return accept;
+            }
+            return reject;
+        }
+        TextEdit {
+            width: parent.width;
+            height: parent.height;
+            read-only: true;
+            text: root.sql;
+            font-size: Family.body;
+            wrap: word-wrap;
+            init => { self.focus(); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        Button { text: @tr("Cancel"); clicked => { root.dismiss(); } }
+        if root.deletes: DangerButton { text: @tr("Apply and delete rows"); clicked => { root.confirm(); } }
+        if !root.deletes: Button { text: @tr("Apply"); primary: true; clicked => { root.confirm(); } }
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "fastdb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Light and fast Linux app built in Rust with Slint."
+
+[dependencies]
+fastdb-core = { path = "../core" }
+# The file chooser (SQLite file, CSV save) through the xdg-desktop-portal, so it works inside the Flatpak too.
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
+slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "compat-1-2", "unstable-winit-030"] }
+
+[build-dependencies]
+slint-build = "1.19"

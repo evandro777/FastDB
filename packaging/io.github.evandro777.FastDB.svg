@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Fast family icon (docs/ICON-STYLE.md): FastDB is brown with a database cylinder. -->
+  <path d="M26 0H64V14H92V28H128V102A26 26 0 0 1 102 128H26A26 26 0 0 1 0 102V26A26 26 0 0 1 26 0Z" fill="#8a5a3c"/>
+  <g transform="translate(62 68) skewX(-8) translate(-62 -68)" fill="none" stroke="#ffffff" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
+    <ellipse cx="62" cy="48" rx="25" ry="10"/>
+    <path d="M37 48V88C37 93.5 48.2 98 62 98S87 93.5 87 88V48"/>
+    <path d="M37 68C37 73.5 48.2 78 62 78S87 73.5 87 68" stroke-width="8"/>
+  </g>
+</svg>

@@ -1,0 +1,52 @@
+// The draggable edge between the sidebar and the rest of the window. Adapted from FastApiClient's divider.
+// The drag is measured in window coordinates (`absolute-position + mouse-x`), not in the handle's own: the handle moves
+// while it is dragged, and its own coordinates would shift under the pointer and make it jitter. The TouchArea keeps
+// the pointer until the button is released, so the drag goes on outside the 8 px strip.
+import { Palette } from "std-widgets.slint";
+
+export component Divider inherits Rectangle {
+    in property <string> label;
+    in property <length> position;
+    callback resize(length);
+    callback reset();
+    private property <length> press-coordinate;
+    private property <length> press-position;
+    forward-focus: keys;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: "\{root.position / 1px}";
+    accessible-action-increment => { root.resize(root.position + 8px); }
+    accessible-action-decrement => { root.resize(root.position - 8px); }
+    // The line itself is 1 px; the strip around it is only there to be grabbed.
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 0px;
+        width: touch.has-hover || touch.pressed || keys.has-focus ? 2px : 1px;
+        height: parent.height;
+        background: touch.has-hover || touch.pressed || keys.has-focus ? Palette.accent-background : Palette.border;
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return { root.reset(); return accept; }
+            if event.text == Key.LeftArrow { root.resize(root.position - 8px); return accept; }
+            if event.text == Key.RightArrow { root.resize(root.position + 8px); return accept; }
+            return reject;
+        }
+        touch := TouchArea {
+            mouse-cursor: MouseCursor.ew-resize;
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                    keys.focus();
+                    root.press-position = root.position;
+                    root.press-coordinate = self.absolute-position.x + self.mouse-x;
+                }
+            }
+            moved => {
+                if self.pressed {
+                    root.resize(root.press-position + self.absolute-position.x + self.mouse-x - root.press-coordinate);
+                }
+            }
+            double-clicked => { root.reset(); }
+        }
+    }
+}
