@@ -13,7 +13,7 @@ syntect = { version = "5.3.0", default-features = false, features = ["default-sy
 unicode-linebreak = "0.1"
 # The Secret Service (GNOME Keyring, KWallet) or the Flatpak secret portal. Its async-std runtime is a few small crates;
 # the default one is tokio. Held at 0.6: 0.7 brings zbus 6, whose handshake the Flatpak D-Bus proxy drops (AGENTS.md).
-oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
+oo7 = { version = "0.7", default-features = false, features = ["async-std", "native_crypto"] }
 futures-lite = "2"
 mysql = { version = "28", default-features = false, features = ["minimal-rust", "buffer-pool"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
