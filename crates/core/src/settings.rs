@@ -21,6 +21,9 @@ pub struct Settings {
     pub theme: String,
     pub width: u32,
     pub height: u32,
+    /// Top-left of the normal (not maximized) window; `None` lets the window manager choose.
+    pub x: Option<i32>,
+    pub y: Option<i32>,
     /// Closed while maximized: `width` and `height` then hold the last normal size, which a restore goes back to.
     pub maximized: bool,
     /// Spaces per indent level in the editor (Tab) and in Format SQL: 2 or 4.
@@ -57,6 +60,8 @@ impl Default for Settings {
             theme: String::new(),
             width: 1100,
             height: 700,
+            x: None,
+            y: None,
             maximized: false,
             indent: 4,
             connections: Vec::new(),
@@ -206,6 +211,8 @@ mod tests {
             theme: "dark".into(),
             width: 700,
             height: 500,
+            x: None,
+            y: None,
             ..Settings::default()
         };
         s.save_to(&dir).unwrap();

@@ -67,8 +67,8 @@ appimage/build.sh             # needs appimagetool on PATH; writes FastDB-<versi
 `$XDG_DATA_HOME/FastDB/settings.toml` (defaults to `~/.local/share/FastDB`; in the Flatpak under `~/.var/app/<app-id>/data/`):
 
 - `language`: `""` follows the system locale; otherwise a code such as `"pt_BR"`. The Language choice in the settings dialog offers `""`, `"en"` and `"pt_BR"`, applies at once and is saved at once.
-- `theme`: `""` follows the system light/dark mode; `"light"` or `"dark"` forces one. Set in the settings dialog (burger button), saved at once.
-- `width`, `height`: the window size, saved when the app exits.
+- `theme`: `""` follows the system light/dark mode; `"light"` or `"dark"` forces one. Set in the settings dialog (gear button), saved at once.
+- `width`, `height`, `x`, `y`: the window size and position, saved when the app exits. The position is ignored on Wayland.
 - `indent`: spaces per indent level, `2` or `4` (default `4`; anything else becomes `4`). Used by the editor's Tab / Shift+Tab and by Format SQL; set in the settings dialog, saved at once.
 - `maximized`: `true` when the window was maximized on exit; it opens maximized again. `width` and `height` then keep the last normal size.
 - `[[connections]]`: the saved connections, written by the Connection dialog. Each has `id`, `name`, `kind` (`"mariadb"`, `"mysql"` or `"sqlite"`), `host`, `port`, `user`, `database` (opened after connecting; empty lists them all) and `path` (the SQLite file). **The password is not here:** it lives in the system keyring, under the attributes `application = fastdb` and `connection = <id>`.

@@ -141,14 +141,14 @@ export component Grid inherits Rectangle {
         height: root.row-height + 2px;
         clip: true;
         background: Palette.alternate-background;
-        Rectangle { y: parent.height - 1px; height: 1px; background: Palette.border; }
+        Rectangle { y: parent.height - 1px; height: 1px; background: Family.hairline; }
         HorizontalLayout {
             x: list.content-x;
             width: max(root.content-width, root.width);
             Rectangle { width: root.gutter; }
             for col in root.columns: Rectangle {
                 width: col.width;
-                Rectangle { x: parent.width - 1px; width: 1px; background: Palette.border.with-alpha(0.6); }
+                Rectangle { x: parent.width - 1px; width: 1px; background: Family.dark ? Palette.border.with-alpha(0.6) : Family.hairline; }
                 Text {
                     x: 8px;
                     width: parent.width - 16px;

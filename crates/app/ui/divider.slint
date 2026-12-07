@@ -3,6 +3,7 @@
 // while it is dragged, and its own coordinates would shift under the pointer and make it jitter. The TouchArea keeps
 // the pointer until the button is released, so the drag goes on outside the 8 px strip.
 import { Palette } from "std-widgets.slint";
+import { Family } from "family.slint";
 
 export component Divider inherits Rectangle {
     in property <string> label;
@@ -23,7 +24,7 @@ export component Divider inherits Rectangle {
         y: 0px;
         width: touch.has-hover || touch.pressed || keys.has-focus ? 2px : 1px;
         height: parent.height;
-        background: touch.has-hover || touch.pressed || keys.has-focus ? Palette.accent-background : Palette.border;
+        background: touch.has-hover || touch.pressed || keys.has-focus ? Palette.accent-background : Family.hairline;
     }
     keys := FocusScope {
         key-pressed(event) => {

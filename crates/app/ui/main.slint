@@ -450,7 +450,7 @@ export component Main inherits Window {
                 // The query tabs: one editor and its results each, with a + to open another.
                 Rectangle {
                     height: 32px;
-                    Rectangle { y: parent.height - 1px; height: 1px; background: Palette.border; }
+                    Rectangle { y: parent.height - 1px; height: 1px; background: Family.hairline; }
                     HorizontalLayout {
                         tabs-flick := Flickable {
                             horizontal-stretch: 1;
@@ -595,8 +595,8 @@ export component Main inherits Window {
                         y: area.editor-h;
                         height: 7px;
                         background: Palette.alternate-background;
-                        Rectangle { y: 0px; height: 1px; background: Palette.border; }
-                        Rectangle { y: parent.height - 1px; height: 1px; background: Palette.border; }
+                        Rectangle { y: 0px; height: 1px; background: Family.hairline; }
+                        Rectangle { y: parent.height - 1px; height: 1px; background: Family.hairline; }
                         property <length> grab;
                         TouchArea {
                             mouse-cursor: row-resize;
@@ -675,7 +675,7 @@ export component Main inherits Window {
                 // The status bar: what happened on the left, what to do about edits on the right.
                 Rectangle {
                     height: 40px;
-                    Rectangle { x: 0px; y: 0px; height: 1px; background: Palette.border; }
+                    Rectangle { x: 0px; y: 0px; height: 1px; background: Family.hairline; }
                     // Only the spacer stretches: a Rectangle-based button would otherwise take its share of the space.
                     // The vertical padding keeps Apply at the 32 px of every other control, not the bar's height.
                     HorizontalLayout {

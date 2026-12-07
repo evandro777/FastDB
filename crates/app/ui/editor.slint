@@ -227,7 +227,7 @@ export component Editor inherits Rectangle {
             : max(8px, root.pad + root.caret-y + flick.content-y + root.line-height);
         height: self.popup-height;
         background: Palette.background;
-        border-color: Palette.border;
+        border-color: Family.hairline;
         border-width: 1px;
         clip: true;
         if root.suggestions.length == 0: Text {

@@ -1455,6 +1455,7 @@ fn main() {
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     ui.set_sidebar_width(settings.sidebar_width);
     let (width, height, maximized) = (settings.width, settings.height, settings.maximized);
+    let pos = settings.x.zip(settings.y);
 
     let app = Rc::new(RefCell::new(App::new(settings, ui.as_weak(), fixture_run)));
     ui.set_tree(app.borrow().tree_model.clone().into());
@@ -1944,10 +1945,10 @@ fn main() {
     // Opens a dialog directly, for the snapshot script.
     #[cfg(debug_assertions)]
     fixtures::open_page(&mut app.borrow_mut(), &ui);
-    ui.window()
-        .set_size(slint::LogicalSize::new(width as f32, height as f32));
-    ui.window().set_maximized(maximized);
-    ui.run().unwrap();
+    instance::place(ui.window(), (width, height), pos, maximized);
+    ui.show().unwrap();
+    instance::activate_when_mapped(&ui);
+    slint::run_event_loop().unwrap();
     // Normal exit only. A fixture run closed by hand must not overwrite the real file either.
     if fixture_run {
         return;
@@ -1955,10 +1956,9 @@ fn main() {
     let mut a = app.borrow_mut();
     // A maximized window's size is the screen's: keep the last normal size instead.
     a.settings.maximized = ui.window().is_maximized();
-    if !a.settings.maximized {
-        let size = ui.window().size().to_logical(ui.window().scale_factor());
-        a.settings.width = size.width.round() as u32;
-        a.settings.height = size.height.round() as u32;
+    if let Some((w, h, x, y)) = instance::normal_geometry(ui.window()) {
+        let s = &mut a.settings;
+        (s.width, s.height, s.x, s.y) = (w, h, Some(x), Some(y));
     }
     a.settings.theme = theme_name(ui.get_color_scheme_index()).into();
     a.settings.sidebar_width = ui.get_sidebar_width();
