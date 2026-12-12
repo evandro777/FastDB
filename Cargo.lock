@@ -382,7 +382,7 @@ dependencies = [
  "regex",
  "rustc-hash 2.1.3",
  "shlex",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -703,6 +703,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "197fd99cb113a8d5d9b6376f3aa817f32c1078f2343b714fff7d2ca44fdf67d5"
 dependencies = [
  "hashbrown 0.16.1",
+]
+
+[[package]]
+name = "code-edit"
+version = "0.1.0"
+dependencies = [
+ "roxmltree",
+ "serde_json",
+ "syntect",
+ "unicode-linebreak",
+ "unicode-width",
+]
+
+[[package]]
+name = "code-edit-slint"
+version = "0.1.0"
+dependencies = [
+ "code-edit",
+ "slint",
 ]
 
 [[package]]
@@ -1180,6 +1199,7 @@ dependencies = [
 name = "fastdb"
 version = "0.1.0"
 dependencies = [
+ "code-edit-slint",
  "fastdb-core",
  "rfd",
  "slint",
@@ -1191,15 +1211,14 @@ dependencies = [
 name = "fastdb-core"
 version = "0.1.0"
 dependencies = [
+ "code-edit",
  "futures-lite",
  "mysql",
  "oo7",
  "rusqlite",
  "serde",
  "sqlformat",
- "syntect",
  "toml",
- "unicode-linebreak",
 ]
 
 [[package]]

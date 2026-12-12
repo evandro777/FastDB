@@ -4,12 +4,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use code_edit_slint::keys::{Clipboard, KeyOutcome, ctrl_letter, handle_key, special_key};
 use fastdb_core::settings::{SavedTab, Settings};
 use fastdb_core::{
     completion::{self, Suggestion},
     csv,
     db::{self, BROWSE_ROWS, ConnConfig, Kind, edits},
-    editor::{Editor, Key, Mods, Shortcut},
+    editor::{Editor, FrameOpts, Mods, Rect, RowSpan},
     highlight, sql,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, platform::Key as SlintKey};
@@ -35,8 +36,6 @@ use tree::{
 };
 use worker::{EVENTS, Event, Session};
 
-/// Rows drawn above and below the ones in view, so a fast scroll does not show blanks.
-const MARGIN_ROWS: usize = 3;
 const MULTI_CLICK: Duration = Duration::from_millis(400);
 /// Tab titles stay short: a long name is cut in the middle.
 const TAB_CHARS: usize = 14;
@@ -180,6 +179,8 @@ struct App {
     /// The width of the editor in columns (it wraps there).
     cols: usize,
     last_press: Option<(Instant, i32, i32, u8)>,
+    /// The button is down from an Alt+click: dragging it would drop the extra carets.
+    alt_press: bool,
     last_tab_click: Option<(Instant, u64)>,
     confirm: Option<Confirm>,
     /// The statements the Apply dialog is showing, kept to run them when it is confirmed.
@@ -200,7 +201,6 @@ struct App {
     completion_open: bool,
     /// Closed since the last request for suggestions: columns that arrive late must not open it again.
     completion_dismissed: bool,
-    completion_index: usize,
     schema_generation: u64,
     /// What the find bar (Ctrl+F) is looking for.
     find: String,
@@ -252,6 +252,7 @@ impl App {
             renaming: None,
             cols: 80,
             last_press: None,
+            alt_press: false,
             last_tab_click: None,
             confirm: None,
             to_apply: None,
@@ -263,7 +264,6 @@ impl App {
             completion: Vec::new(),
             completion_open: false,
             completion_dismissed: false,
-            completion_index: 0,
             schema_generation: 0,
             find: String::new(),
             binding: None,
@@ -383,7 +383,7 @@ impl App {
     fn add_tab(&mut self, conn: Option<String>, db: String, text: &str, title: Option<String>) -> usize {
         let mut editor = Editor::new(text, self.cols);
         editor.set_name("query.sql");
-        editor.buf.indent_width = self.settings.indent.into();
+        editor.set_default_tab(self.settings.indent.into());
         let conn = conn.or_else(|| self.settings.connections.first().map(|c| c.id.clone()));
         // Numbered within its connection, so the first tab of a connection is always "Query 1".
         let number = self
@@ -491,54 +491,44 @@ impl App {
 
 /// Pushes what the editor holds into the window: the row count, the colored rows in view, the selection and the caret.
 fn show_editor(ui: &Main, editor: &mut Editor) {
-    ui.set_total_rows(editor.wrapped().total_rows() as i32);
-    let first = ui.get_first_row().max(0) as usize;
-    let count = ui.get_visible_rows().max(0) as usize;
-    let (from, to) = (first.saturating_sub(MARGIN_ROWS), first + count + MARGIN_ROWS);
-    let spans: Vec<Span> = editor
-        .spans(from, to)
-        .into_iter()
-        .map(|s| Span {
-            row: s.row as i32,
-            col: s.col as i32,
-            text: s.text.into(),
-            role: s.role as i32,
-        })
-        .collect();
-    ui.set_spans(model(spans));
-    let wrapped = editor.wrapped();
-    let rects: Vec<SelRect> = editor
-        .buf
-        .selection()
-        .map(|sel| wrapped.selection_rects(sel, from, to))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(row, col, len)| SelRect {
-            row: row as i32,
-            col: col as i32,
-            len: len as i32,
-        })
-        .collect();
-    ui.set_selection(model(rects));
-    let found = if ui.get_find_open() {
-        editor.matches(from, to)
-    } else {
-        Vec::new()
+    let opts = FrameOpts {
+        ligatures: true,
+        wrap: true,
+        finding: ui.get_find_open(),
+        ..Default::default()
     };
-    let wrapped = editor.wrapped();
-    let marks: Vec<SelRect> = found
-        .into_iter()
-        .flat_map(|r| wrapped.selection_rects(r, from, to))
-        .map(|(row, col, len)| SelRect {
-            row: row as i32,
-            col: col as i32,
-            len: len as i32,
-        })
-        .collect();
-    ui.set_matches(model(marks));
-    let (row, col) = editor.caret();
-    ui.set_caret_row(row as i32);
-    ui.set_caret_col(col as i32);
+    let first = ui.get_first_row().max(0) as usize;
+    let f = editor.frame(first, ui.get_visible_rows().max(0) as usize, &opts);
+    let span = |s: RowSpan| Span {
+        row: s.row as i32,
+        col: s.col as i32,
+        text: s.text.into(),
+        role: s.role as i32,
+        emoji: s.emoji,
+    };
+    let rects = |list: Vec<Rect>| {
+        model(
+            list.into_iter()
+                .map(|r| SelRect {
+                    row: r.row as i32,
+                    col: r.col as i32,
+                    len: r.len as i32,
+                })
+                .collect(),
+        )
+    };
+    ui.set_total_rows(f.total_rows as i32);
+    ui.set_max_cols(f.max_cols as i32);
+    ui.set_spans(model(f.spans.into_iter().map(span).collect()));
+    ui.set_marks(model(f.marks.into_iter().map(span).collect()));
+    ui.set_tab_marks(rects(f.tabs));
+    ui.set_selection(rects(f.selection));
+    ui.set_has_selection(editor.buf.selection().is_some());
+    ui.set_carets(rects(f.carets));
+    ui.set_brackets(rects(f.brackets));
+    ui.set_matches(rects(f.matches));
+    ui.set_caret_row(f.caret_row as i32);
+    ui.set_caret_col(f.caret_col as i32);
 }
 
 fn refresh_editor(app: &mut App, ui: &Main) {
@@ -546,22 +536,18 @@ fn refresh_editor(app: &mut App, ui: &Main) {
     let tab = app.tab();
     tab.editor.set_cols(cols);
     show_editor(ui, &mut tab.editor);
-    ui.set_suggestions(model(
+    ui.set_completions(model(app.completion.iter().map(|s| s.name.as_str().into()).collect()));
+    ui.set_completion_kinds(model(
         app.completion
             .iter()
-            .map(|s| CompletionItem {
-                name: s.name.clone().into(),
-                category: match s.category {
-                    completion::Category::Table => ui.global::<Tr>().invoke_category_table(),
-                    completion::Category::Field => ui.global::<Tr>().invoke_category_field(),
-                    completion::Category::Function => ui.global::<Tr>().invoke_category_function(),
-                    completion::Category::Keyword => ui.global::<Tr>().invoke_category_keyword(),
-                },
+            .map(|s| match s.category {
+                completion::Category::Table => 2,
+                completion::Category::Field => 3,
+                completion::Category::Function => 4,
+                completion::Category::Keyword => 5,
             })
             .collect(),
     ));
-    ui.set_suggestions_open(app.completion_open);
-    ui.set_suggestion_index(app.completion_index as i32);
 }
 
 fn refresh_tabs(app: &App, ui: &Main) {
@@ -957,7 +943,9 @@ fn replace_one(app: &mut App, ui: &Main, with: &str) {
 
 fn replace_all(app: &mut App, ui: &Main, with: &str) {
     let query = app.find.clone();
-    let count = app.tab().editor.replace_all(&query, with);
+    // Counted first: `replace_every` does not say how many it replaced.
+    let count = app.tab().editor.find(&query, true, true).1;
+    app.tab().editor.replace_every(&query, with);
     app.tab().status_left = ui.global::<Tr>().invoke_replaced(count as i32);
     // The counter would otherwise keep the numbers from before.
     find_counts(app, ui, (0, 0));
@@ -1296,54 +1284,6 @@ fn handle_event(app: &mut App, ui: &Main, event: Event) {
 }
 
 // ----- keys -----
-
-/// The editor key a Slint key event stands for, and whether Shift is implied (Shift+Tab arrives as Backtab).
-fn special_key(text: &str) -> Option<(Key, bool)> {
-    let mut chars = text.chars();
-    let c = chars.next().filter(|_| chars.as_str().is_empty())?;
-    let is = |k: SlintKey| c == char::from(k);
-    let key = if is(SlintKey::LeftArrow) {
-        Key::Left
-    } else if is(SlintKey::RightArrow) {
-        Key::Right
-    } else if is(SlintKey::UpArrow) {
-        Key::Up
-    } else if is(SlintKey::DownArrow) {
-        Key::Down
-    } else if is(SlintKey::Home) {
-        Key::Home
-    } else if is(SlintKey::End) {
-        Key::End
-    } else if is(SlintKey::PageUp) {
-        Key::PageUp
-    } else if is(SlintKey::PageDown) {
-        Key::PageDown
-    } else if is(SlintKey::Backspace) {
-        Key::Backspace
-    } else if is(SlintKey::Delete) {
-        Key::Delete
-    } else if is(SlintKey::Return) {
-        Key::Enter
-    } else if is(SlintKey::Tab) {
-        Key::Tab
-    } else if is(SlintKey::Backtab) {
-        return Some((Key::Tab, true));
-    } else {
-        return None;
-    };
-    Some((key, false))
-}
-
-/// The letter of a Ctrl+letter, lower case. Some platforms report it as a control code (Ctrl+A is U+0001).
-fn ctrl_letter(text: &str) -> Option<char> {
-    let mut chars = text.chars();
-    let c = chars.next().filter(|_| chars.as_str().is_empty())?;
-    match c {
-        '\u{1}'..='\u{1a}' => Some((b'a' + c as u8 - 1) as char),
-        c if c.is_alphabetic() => c.to_lowercase().next(),
-        _ => None,
-    }
-}
 
 /// The desktop's monospace font. Slint takes one family name, not the generic `monospace`, so ask fontconfig.
 fn monospace_family() -> String {
@@ -1696,61 +1636,21 @@ fn main() {
     on!(ui, app, on_params_dismissed, |a, _ui| a.binding = None);
 
     // The editor: Slint forwards keys, text and the mouse; Rust owns the text.
+    // The suggestion list takes its own keys (arrows, Enter, Tab, Esc) before this is called.
     on!(ui, app, on_key, |a, ui, text, ctrl, shift, alt| {
-        // "No suggestions" takes no keys: Enter, Tab and the arrows belong to the editor then.
-        if a.completion_open && !a.completion.is_empty() && !ctrl && !alt {
-            match text.as_str() {
-                _ if text == char::from(SlintKey::UpArrow).to_string() => {
-                    a.completion_index = a.completion_index.saturating_sub(1);
-                    refresh_editor(&mut a, &ui);
-                    return true;
-                }
-                _ if text == char::from(SlintKey::DownArrow).to_string() => {
-                    a.completion_index = (a.completion_index + 1).min(a.completion.len().saturating_sub(1));
-                    refresh_editor(&mut a, &ui);
-                    return true;
-                }
-                _ if text == char::from(SlintKey::Return).to_string()
-                    || text == char::from(SlintKey::Tab).to_string() =>
-                {
-                    let i = a.completion_index;
-                    accept_completion(&mut a, &ui, i);
-                    return true;
-                }
-                _ if text == char::from(SlintKey::Escape).to_string() => {
-                    a.close_completion();
-                    refresh_editor(&mut a, &ui);
-                    return true;
-                }
-                _ => {}
-            }
-        }
         a.close_completion();
-        let mut mods = Mods { ctrl, shift, alt };
-        // What to do once the state is no longer borrowed: both of these come back into Rust through `typed`.
-        let ed = &mut a.tab().editor;
-        let mut clipboard = None;
-        if let Some((key, implied_shift)) = special_key(&text) {
-            mods.shift |= implied_shift;
-            if !ed.key(key, mods, ui.get_visible_rows().max(0) as usize) {
-                return false;
-            }
-        } else if ctrl && !alt {
-            match ctrl_letter(&text).map(|l| ed.shortcut(l, shift)) {
-                None | Some(Shortcut::Ignored) => return false,
-                Some(Shortcut::Copy(s)) => clipboard = Some(Some(s)),
-                Some(Shortcut::Paste) => clipboard = Some(None),
-                Some(Shortcut::Handled) => {}
-            }
-        } else {
-            // Text: let it through to the hidden input, which hands it back as `typed`.
+        let page_rows = ui.get_visible_rows().max(0) as usize;
+        let mods = Mods { ctrl, shift, alt };
+        // Anything else is text: let it through to the hidden input, which hands it back as `typed`.
+        let KeyOutcome::Used { clipboard, .. } = handle_key(&mut a.tab().editor, &text, mods, page_rows) else {
             return false;
-        }
+        };
         edited(&mut a, &ui);
+        // Done once the state is no longer borrowed: both of these come back into Rust through `typed`.
         drop(a);
         match clipboard {
-            Some(Some(s)) => ui.invoke_copy_text(s.into()),
-            Some(None) => ui.invoke_paste(),
+            Some(Clipboard::Copy(s)) => ui.invoke_copy_text(s.into()),
+            Some(Clipboard::Paste) => ui.invoke_paste(),
             None => {}
         }
         true
@@ -1760,13 +1660,21 @@ fn main() {
         edited(&mut a, &ui);
         update_completion(&mut a, &ui, true);
     });
-    on!(ui, app, on_completion_choose, |a, ui, index| accept_completion(
+    on!(ui, app, on_complete_pick, |a, ui, index| accept_completion(
         &mut a,
         &ui,
         index.max(0) as usize
     ));
+    on!(ui, app, on_complete_dismiss, |a, ui| {
+        a.close_completion();
+        refresh_editor(&mut a, &ui);
+    });
     on!(ui, app, on_format_sql, |a, ui| format_sql(&mut a, &ui));
-    on!(ui, app, on_mouse, |a, ui, kind, row, col, shift| {
+    on!(ui, app, on_mouse, |a, ui, kind, row, col, shift, _ctrl| {
+        // The pointer only moved (kind 3): nothing here follows it, and it must not close the suggestions.
+        if kind == 3 {
+            return;
+        }
         a.close_completion();
         let (r, c) = (row.max(0) as usize, col.max(0) as usize);
         let clicks = match a.last_press {
@@ -1777,11 +1685,15 @@ fn main() {
         };
         match kind {
             0 => a.tab().editor.press(r, c, shift, clicks),
-            1 => a.tab().editor.drag(r, c),
+            1 if !a.alt_press => a.tab().editor.drag(r, c),
+            // Alt+click: one more caret.
+            4 => a.tab().editor.press_alt(r, c),
             _ => return,
         }
-        if kind == 0 {
-            a.last_press = Some((Instant::now(), row, col, clicks));
+        match kind {
+            0 => (a.alt_press, a.last_press) = (false, Some((Instant::now(), row, col, clicks))),
+            4 => (a.alt_press, a.last_press) = (true, None),
+            _ => {}
         }
         edited(&mut a, &ui);
     });
@@ -1806,10 +1718,14 @@ fn main() {
             return false;
         }
         if !ctrl {
+            // A request still waiting for the schema is dropped too, but only a list on screen uses up the Esc.
             if text == char::from(SlintKey::Escape).to_string() && a.completion_open {
+                let shown = !a.completion.is_empty();
                 a.close_completion();
                 refresh_editor(&mut a, &ui);
-                return true;
+                if shown {
+                    return true;
+                }
             }
             // Before Stop: closing the find bar must not interrupt a running statement.
             if text == char::from(SlintKey::Escape).to_string() && ui.get_find_open() {
@@ -1926,7 +1842,7 @@ fn main() {
                 a.settings.indent = width;
                 a.save_settings();
                 for t in &mut a.tabs {
-                    t.editor.buf.indent_width = width.into();
+                    t.editor.set_default_tab(width.into());
                 }
             }
         }
@@ -2074,18 +1990,6 @@ mod tests {
         assert_eq!(locale_code("pt_BR.UTF-8"), "pt_BR");
         assert_eq!(locale_code("pt_BR@euro"), "pt_BR");
         assert_eq!(locale_code("C"), "C");
-    }
-
-    #[test]
-    fn ctrl_letters_come_as_letters_or_control_codes() {
-        assert_eq!(ctrl_letter("t"), Some('t'));
-        assert_eq!(ctrl_letter("T"), Some('t'));
-        assert_eq!(ctrl_letter("\u{14}"), Some('t'));
-        // Ctrl+Backspace arrives as Ctrl+H's control code: the window shortcuts must be able to tell them apart.
-        assert_eq!(ctrl_letter("\u{8}"), Some('h'));
-        assert!(special_key("\u{8}").is_some() && special_key("h").is_none() && special_key("\u{6}").is_none());
-        assert_eq!(ctrl_letter("ab"), None);
-        assert_eq!(ctrl_letter("1"), None);
     }
 
     #[test]

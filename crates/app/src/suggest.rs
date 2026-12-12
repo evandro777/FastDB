@@ -112,7 +112,7 @@ pub(super) fn update_completion(app: &mut App, ui: &Main, automatic: bool) {
         app.completion = completion::complete(&text, caret, kind, &db, &tables, &fields);
         app.completion.truncate(7);
         app.completion_open = explicit || !app.completion.is_empty();
-        app.completion_index = 0;
+        ui.set_completion_index(0);
     }
     if eligible {
         request_completion_schema(app, completion::referenced_tables(&text, caret, kind));

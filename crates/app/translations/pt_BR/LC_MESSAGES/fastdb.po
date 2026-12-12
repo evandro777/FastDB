@@ -71,10 +71,6 @@ msgctxt "Tr"
 msgid "No tables"
 msgstr "Nenhuma tabela"
 
-msgctxt "Editor"
-msgid "No suggestions"
-msgstr "Nenhuma sugestão"
-
 msgctxt "Tr"
 msgid "Choose a connection first."
 msgstr "Escolha uma conexão primeiro."
@@ -232,22 +228,6 @@ msgid "Not formatted: the formatter would change what this statement does."
 msgstr "Não formatado: o formatador mudaria o que este comando faz."
 
 msgctxt "Tr"
-msgid "table"
-msgstr "tabela"
-
-msgctxt "Tr"
-msgid "field"
-msgstr "campo"
-
-msgctxt "Tr"
-msgid "function"
-msgstr "função"
-
-msgctxt "Tr"
-msgid "keyword"
-msgstr "palavra-chave"
-
-msgctxt "Tr"
 msgid "Quit"
 msgstr "Sair"
 
@@ -351,9 +331,25 @@ msgctxt "Tree"
 msgid "Browse data"
 msgstr "Ver dados"
 
-msgctxt "Editor"
+msgctxt "Main"
 msgid "Format SQL"
 msgstr "Formatar SQL"
+
+msgctxt "Main"
+msgid "Cut"
+msgstr "Recortar"
+
+msgctxt "Main"
+msgid "Copy"
+msgstr "Copiar"
+
+msgctxt "Main"
+msgid "Paste"
+msgstr "Colar"
+
+msgctxt "Main"
+msgid "Select all"
+msgstr "Selecionar tudo"
 
 msgctxt "Grid"
 msgid "Copy value"

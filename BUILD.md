@@ -3,7 +3,7 @@
 ## How it is built
 
 - **Rust + Slint** with the winit backend and the **software renderer** (no GPU/GL context, which is where most of the memory of a toolkit app goes).
-- **`crates/core`** has the logic with no UI code, so a CLI could reuse it: settings, the database drivers (`db/`: SQLite through `rusqlite` with SQLite built in, MySQL and MariaDB through `mysql`), statement splitting (`sql.rs`), the edit-to-SQL builder (`db/edits.rs`), CSV, the keyring (`secrets.rs`, `oo7`) and the text engine of the editor (`buffer.rs`, `wrap.rs`, `editor.rs`, `highlight.rs` with `syntect`). **`crates/app`** is the Slint UI and `main.rs`.
+- **`crates/core`** has the logic with no UI code, so a CLI could reuse it: settings, the database drivers (`db/`: SQLite through `rusqlite` with SQLite built in, MySQL and MariaDB through `mysql`), statement splitting (`sql.rs`), the edit-to-SQL builder (`db/edits.rs`), CSV and the keyring (`secrets.rs`, `oo7`). **`crates/app`** is the Slint UI and `main.rs`. The SQL editor is FastEdit's `code-edit` and `code-edit-slint` crates, so [FastEdit](https://github.com/evandro777/FastEdit) must be checked out beside this folder.
 - **No async runtime.** Every query tab has its own thread and database session; results are handed to the UI thread with `slint::invoke_from_event_loop`.
 
 More detail for contributors is in [`AGENTS.md`](AGENTS.md).

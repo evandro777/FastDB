@@ -2,7 +2,7 @@ import { Button, ComboBox, Palette, ScrollView } from "std-widgets.slint";
 import { Family } from "family.slint";
 import { AboutCard, PrefRow } from "about.slint";
 import { AlertIcon, CloseButton, GhostButton, IconButton, MenuButton, TabItem } from "controls.slint";
-import { CompletionItem, Editor, Span, SelRect } from "editor.slint";
+import { Editor, GutterRow, SelRect, Span } from "@code-edit/editor.slint";
 import { Grid, GridColumn, GridRow } from "grid.slint";
 import { Tree, TreeRow } from "tree.slint";
 import { Divider } from "divider.slint";
@@ -65,10 +65,6 @@ export global Tr {
     public pure function quit-title() -> string { return @tr("Quit FastDB?"); }
     public pure function quit-body() -> string { return @tr("Running queries are cut off, and changes that were not applied are lost."); }
     public pure function not-formatted() -> string { return @tr("Not formatted: the formatter would change what this statement does."); }
-    public pure function category-table() -> string { return @tr("table"); }
-    public pure function category-field() -> string { return @tr("field"); }
-    public pure function category-function() -> string { return @tr("function"); }
-    public pure function category-keyword() -> string { return @tr("keyword"); }
     public pure function quit-label() -> string { return @tr("Quit"); }
     public pure function row-gone() -> string { return @tr("A row could not be found: it was changed or removed by someone else, so nothing was applied. Run the query again to see the current rows."); }
 }
@@ -206,9 +202,16 @@ export component Main inherits Window {
     // The editor: Rust owns the text, caret and selection; these are what it draws.
     in property <[Span]> spans <=> editor.spans;
     in property <[SelRect]> selection <=> editor.selection;
-    in property <[CompletionItem]> suggestions;
-    in property <bool> suggestions-open;
-    in property <int> suggestion-index;
+    in property <[Span]> marks <=> editor.marks;
+    in property <[SelRect]> tab-marks <=> editor.tab-marks;
+    in property <[SelRect]> carets <=> editor.carets;
+    in property <[SelRect]> brackets <=> editor.brackets;
+    in property <bool> has-selection <=> editor.has-selection;
+    in property <int> max-cols <=> editor.max-cols;
+    in property <[string]> completions <=> editor.completions;
+    // 2 table, 3 field, 4 function, 5 keyword: which of the editor's `kind-icons` a suggestion shows.
+    in property <[int]> completion-kinds <=> editor.completion-kinds;
+    in-out property <int> completion-index <=> editor.completion-index;
     in property <int> total-rows <=> editor.total-rows;
     in property <int> caret-row <=> editor.caret-row;
     in property <int> caret-col <=> editor.caret-col;
@@ -220,8 +223,9 @@ export component Main inherits Window {
     callback key(string, bool, bool, bool) -> bool;
     callback typed(string);
     callback format-sql();
-    callback completion-choose(int);
-    callback mouse(int, int, int, bool);
+    callback complete-pick(int);
+    callback complete-dismiss();
+    callback mouse(int, int, int, bool, bool);
     callback layout-changed();
     public function focus-editor() { editor.focus-editor(); }
     public function paste() { editor.paste(); }
@@ -580,15 +584,43 @@ export component Main inherits Window {
                         editor := Editor {
                             font-size: 14px;
                             finding: root.find-open;
-                            suggestions: root.suggestions;
-                            suggestions-open: root.suggestions-open;
-                            suggestion-index: root.suggestion-index;
+                            custom-menu: true;
+                            context-menu(x, y) => { editor-menu.show({ x: x, y: y }); }
+                            kind-icons: [
+                                @image-url("icons/table.svg"),
+                                @image-url("icons/field.svg"),
+                                @image-url("icons/function.svg"),
+                                @image-url("icons/keyword.svg"),
+                            ];
+                            kind-colors: [
+                                Family.dark ? #e0a35c : #a35b12,
+                                Family.dark ? #79c0ff : #0550ae,
+                                Family.dark ? #d2a8ff : #8250df,
+                                Family.dark ? #7ee787 : #116329,
+                            ];
                             key(text, ctrl, shift, alt) => { return root.key(text, ctrl, shift, alt); }
                             typed(t) => { root.typed(t); }
-                            format-sql => { root.format-sql(); editor.focus-editor(); }
-                            completion-choose(i) => { root.completion-choose(i); editor.focus-editor(); }
-                            mouse(kind, row, col, shift) => { root.mouse(kind, row, col, shift); }
+                            complete-pick(i) => { root.complete-pick(i); editor.focus-editor(); }
+                            complete-dismiss => { root.complete-dismiss(); }
+                            // The last argument is Ctrl held, which only links use.
+                            mouse(kind, row, col, shift, ctrl) => { root.mouse(kind, row, col, shift, ctrl); }
                             layout-changed => { root.layout-changed(); }
+
+                            editor-menu := ContextMenuArea {
+                                // Left to the layout, a zero-size child is centred, and the menu would open that far off.
+                                x: 0px;
+                                y: 0px;
+                                width: 0px;
+                                height: 0px;
+                                Menu {
+                                    MenuItem { title: @tr("Format SQL"); activated => { root.format-sql(); editor.focus-editor(); } }
+                                    MenuSeparator { }
+                                    MenuItem { title: @tr("Cut"); activated => { editor.shortcut("x", false); } }
+                                    MenuItem { title: @tr("Copy"); activated => { editor.shortcut("c", false); } }
+                                    MenuItem { title: @tr("Paste"); activated => { editor.shortcut("v", false); } }
+                                    MenuItem { title: @tr("Select all"); activated => { editor.shortcut("a", false); } }
+                                }
+                            }
                         }
                     }
                     Rectangle {
