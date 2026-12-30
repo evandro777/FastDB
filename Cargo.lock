@@ -707,18 +707,20 @@ dependencies = [
 
 [[package]]
 name = "code-edit"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
+ "icu_properties",
  "roxmltree",
  "serde_json",
  "syntect",
  "unicode-linebreak",
+ "unicode-segmentation",
  "unicode-width",
 ]
 
 [[package]]
 name = "code-edit-slint"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "code-edit",
  "slint",

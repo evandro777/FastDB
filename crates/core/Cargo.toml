@@ -10,7 +10,7 @@ publish.workspace = true
 serde = { version = "1", features = ["derive"] }
 toml = "1.1"
 # The editor's text engine, shared with the other Fast apps (see AGENTS.md).
-code-edit = { git = "https://github.com/evandro777/FastCodeEdit", tag = "v0.1.0" }
+code-edit = { git = "https://github.com/evandro777/FastCodeEdit", tag = "v0.1.2" }
 # The Secret Service (GNOME Keyring, KWallet) or the Flatpak secret portal. Its async-std runtime is a few small crates;
 # the default one is tokio. Held at 0.6: 0.7 brings zbus 6, whose handshake the Flatpak D-Bus proxy drops (AGENTS.md).
 oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
