@@ -3,6 +3,8 @@ use mysql::consts::CapabilityFlags;
 use mysql::prelude::Queryable;
 use mysql::{Conn, Opts, OptsBuilder, Value};
 use std::io::Read;
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::time::Duration;
 
 use super::{Cell, Column, ConnConfig, Driver, Kind, Outcome, Result, RowSet};
 
@@ -64,6 +66,10 @@ fn may_change_tx(sql: &str) -> bool {
 // shortcut: plain TCP, no TLS; fine for localhost and a LAN. Add the `rustls-tls-ring` feature and `SslOpts` before
 // pointing it at a server across the internet.
 pub fn connect(cfg: &ConnConfig, password: &str) -> Result<Box<dyn Driver>> {
+    connect_with_timeout(cfg, password, Duration::from_secs(10))
+}
+
+fn connect_with_timeout(cfg: &ConnConfig, password: &str, timeout: Duration) -> Result<Box<dyn Driver>> {
     if cfg.host.trim().is_empty() {
         return Err("Enter the server's host name.".into());
     }
@@ -90,8 +96,10 @@ pub fn connect(cfg: &ConnConfig, password: &str) -> Result<Box<dyn Driver>> {
             "SET autocommit=1, sql_mode = TRIM(BOTH ',' FROM \
              REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','))",
         ])
-        // The default is the system's own limit, minutes, and Stop cannot interrupt a connection being made.
-        .tcp_connect_timeout(Some(std::time::Duration::from_secs(10)))
+        .tcp_connect_timeout(Some(timeout))
+        // The server can accept the socket without sending its greeting or finishing authentication.
+        .read_timeout(Some(timeout))
+        .write_timeout(Some(timeout))
         // A network that silently drops is noticed after about a minute, instead of the tab waiting on it for good.
         // Not a read timeout, which would also cut long queries.
         .tcp_keepalive_time_ms(Some(30_000))
@@ -99,6 +107,11 @@ pub fn connect(cfg: &ConnConfig, password: &str) -> Result<Box<dyn Driver>> {
         .tcp_keepalive_probe_count(Some(3))
         .into();
     let conn = Conn::new(opts.clone()).map_err(es)?;
+    // SAFETY: conn owns the socket and stays alive for the whole borrow.
+    let fd = unsafe { BorrowedFd::borrow_raw(conn.as_raw_fd()) };
+    let socket = socket2::SockRef::from(&fd);
+    socket.set_read_timeout(None).map_err(|e| e.to_string())?;
+    socket.set_write_timeout(None).map_err(|e| e.to_string())?;
     Ok(Box::new(MySql {
         conn,
         opts,
@@ -262,10 +275,9 @@ impl Driver for MySql {
     }
 
     fn execute(&mut self, sql: &str, max_rows: usize) -> Result<Outcome> {
-        // The library reads a result to its end when it is dropped, so a cut query is killed first. Only one that
-        // reads: killing a CALL would stop its writes half way.
+        // Read each result to completion, even after reaching the display cap. A SELECT can call
+        // a function that writes, and dropping the iterator would discard later errors.
         self.note(sql);
-        let kill = crate::sql::only_reads(sql).then(|| self.canceller());
         let mut res = self.conn.query_iter(sql).map_err(es)?;
         // A CALL can return several sets; the first one is shown, the rest is only checked for errors.
         let Some(set) = res.iter() else {
@@ -288,20 +300,18 @@ impl Driver for MySql {
             let mut binary = vec![false; columns.len()];
             let mut bytes = 0;
             for row in set {
+                let values = row.map_err(es)?.unwrap();
+                if truncated {
+                    continue;
+                }
                 if rows.len() == max_rows {
                     truncated = true;
-                    if let Some(kill) = &kill {
-                        kill();
-                    }
-                    break;
+                    continue;
                 }
-                let values = row.map_err(es)?.unwrap();
                 let (row, storage): (Vec<_>, Vec<_>) = values
                     .into_iter()
-                    .enumerate()
-                    .map(|(i, v)| {
+                    .map(|v| {
                         let bytes = matches!(&v, Value::Bytes(b) if std::str::from_utf8(b).is_err());
-                        binary[i] |= bytes;
                         let repr = if bytes {
                             super::CellRepr::ServerBytes
                         } else {
@@ -313,10 +323,10 @@ impl Driver for MySql {
                 bytes += super::result_row_bytes(&row);
                 if bytes > super::MAX_BYTES {
                     truncated = true;
-                    if let Some(kill) = &kill {
-                        kill();
-                    }
-                    break;
+                    continue;
+                }
+                for (flag, value) in binary.iter_mut().zip(&storage) {
+                    *flag |= matches!(value, super::CellRepr::ServerBytes);
                 }
                 rows.push(row);
                 repr.push(storage);
@@ -329,11 +339,9 @@ impl Driver for MySql {
                 repr,
             })
         };
-        if !truncated {
-            while let Some(set) = res.iter() {
-                for row in set {
-                    row.map_err(es)?;
-                }
+        while let Some(set) = res.iter() {
+            for row in set {
+                row.map_err(es)?;
             }
         }
         Ok(outcome)
@@ -368,6 +376,32 @@ impl Driver for MySql {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connected_socket_that_never_sends_a_greeting_times_out() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        socket2::SockRef::from(&listener)
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            // The driver may send a quit packet on drop. It must still close the connection.
+            stream.read_to_end(&mut Vec::new())
+        });
+        let cfg = ConnConfig {
+            kind: Kind::MySql,
+            host: "127.0.0.1".into(),
+            port,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let result = connect_with_timeout(&cfg, "", Duration::from_millis(150));
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        peer.join().unwrap().unwrap();
+    }
 
     #[test]
     fn statements_that_can_end_a_transaction_are_probed() {

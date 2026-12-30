@@ -76,6 +76,24 @@ struct QueryTab {
     result_statement: Option<usize>,
 }
 
+struct TabSaveState {
+    id: u64,
+    revision: u64,
+    conn: Option<String>,
+    db: String,
+    title: Option<String>,
+}
+
+impl TabSaveState {
+    fn matches(&self, tab: &QueryTab) -> bool {
+        self.id == tab.id
+            && self.revision == tab.editor.buf.revision()
+            && self.conn == tab.conn
+            && self.db == tab.db
+            && self.title == tab.title
+    }
+}
+
 #[derive(Default)]
 struct StatementRanges {
     key: Option<(u64, bool)>,
@@ -176,6 +194,7 @@ enum Confirm {
 
 struct App {
     settings: Settings,
+    tab_save_state: Vec<TabSaveState>,
     settings_dirty: bool,
     settings_load_error: Option<SharedString>,
     /// A fixture run (scripts/ui-snapshot.sh) never writes the real settings.
@@ -250,6 +269,7 @@ impl App {
         let mut app = Self {
             side,
             settings,
+            tab_save_state: Vec::new(),
             settings_dirty: false,
             settings_load_error: None,
             fixture,
@@ -304,19 +324,59 @@ impl App {
     /// Saves when the tabs differ from what was saved (true if it did). Called on a timer, so a crash or a logout
     /// loses only the last few seconds of typing.
     fn autosave(&mut self, write: impl FnOnce(&Settings) -> std::io::Result<()>) -> bool {
-        let tabs = self.saved_tabs();
-        self.settings_dirty |= tabs != self.settings.tabs;
+        if self.tab_save_state.len() != self.tabs.len()
+            || !self
+                .tab_save_state
+                .iter()
+                .zip(&self.tabs)
+                .all(|(saved, tab)| saved.matches(tab))
+        {
+            self.update_saved_tabs();
+        }
         if !self.settings_dirty {
             return false;
         }
-        self.settings.tabs = tabs;
         self.persist_settings(write)
     }
 
     /// Saves the settings with the current connection and tabs.
     fn save_settings(&mut self) -> bool {
-        self.settings.tabs = self.saved_tabs();
+        self.update_saved_tabs();
         self.persist_settings(Settings::save)
+    }
+
+    fn update_saved_tabs(&mut self) {
+        self.tab_save_state = self
+            .tabs
+            .iter()
+            .map(|tab| TabSaveState {
+                id: tab.id,
+                revision: tab.editor.buf.revision(),
+                conn: tab.conn.clone(),
+                db: tab.db.clone(),
+                title: tab.title.clone(),
+            })
+            .collect();
+        let current = self.persisted_tabs().map(|tab| {
+            (
+                tab.conn.as_deref().unwrap_or_default(),
+                tab.db.as_str(),
+                tab.title.as_deref(),
+                tab.editor.buf.text(),
+            )
+        });
+        let saved = self.settings.tabs.iter().map(|tab| {
+            (
+                tab.conn.as_str(),
+                tab.db.as_str(),
+                tab.title.as_deref(),
+                tab.text.as_str(),
+            )
+        });
+        if current.ne(saved) {
+            self.settings.tabs = self.saved_tabs();
+            self.settings_dirty = true;
+        }
     }
 
     fn save_window(&mut self, ui: &Main) -> bool {
@@ -375,9 +435,7 @@ impl App {
     }
 
     fn saved_tabs(&self) -> Vec<SavedTab> {
-        self.tabs
-            .iter()
-            .filter(|t| !t.editor.buf.text().trim().is_empty() || t.title.is_some())
+        self.persisted_tabs()
             .map(|t| SavedTab {
                 conn: t.conn.clone().unwrap_or_default(),
                 db: t.db.clone(),
@@ -385,6 +443,12 @@ impl App {
                 text: t.editor.buf.text().to_string(),
             })
             .collect()
+    }
+
+    fn persisted_tabs(&self) -> impl Iterator<Item = &QueryTab> {
+        self.tabs
+            .iter()
+            .filter(|tab| !tab.editor.buf.text().trim().is_empty() || tab.title.is_some())
     }
 
     /// The active tab's grid, unless it is running: an edit made then would be thrown away, and a second Apply
@@ -1571,6 +1635,9 @@ fn handle_event(app: &mut App, ui: &Main, event: Event) {
                 Ok(t) => d.tables = t,
                 Err(e) => d.error = Some(e),
             }
+            if app.side.as_deref() == Some(conn.as_str()) {
+                tree::load_filter_tables(app);
+            }
             refresh_tree(app, ui);
         }
         Event::CompletionSchema {
@@ -1841,6 +1908,10 @@ fn main() {
         &mut a, &ui, i
     ));
     on!(ui, app, on_db_changed, |a, ui, i| {
+        if a.tab().running {
+            refresh_toolbar(&a, &ui);
+            return;
+        }
         let name = a.tab().conn.clone().and_then(|id| {
             a.nodes
                 .get(&id)
@@ -2599,6 +2670,25 @@ mod tests {
         }));
         assert!(ui.get_settings_save_error().is_empty());
         assert!(!app.autosave(|_| panic!("already saved")));
+    }
+
+    #[test]
+    fn autosave_tracks_tab_metadata_and_reordering_without_editor_edits() {
+        let mut app = App::new(Settings::default(), Default::default(), true);
+        app.tabs[0].editor.load("SELECT 1");
+        app.add_tab(None, String::new(), "SELECT 2", None);
+        assert!(app.autosave(Settings::save));
+        app.tabs.swap(0, 1);
+        app.tabs[0].title = Some("Second query".into());
+        app.tabs[0].db = "reporting".into();
+        assert!(app.autosave(Settings::save));
+        let saved = &app.settings.tabs[0];
+        assert_eq!(saved.text, "SELECT 2");
+        assert_eq!(saved.title.as_deref(), Some("Second query"));
+        assert_eq!(saved.db, "reporting");
+        let original = saved.text.as_ptr();
+        assert!(!app.autosave(|_| panic!("idle autosave must not write")));
+        assert_eq!(app.settings.tabs[0].text.as_ptr(), original);
     }
 
     #[test]

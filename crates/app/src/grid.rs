@@ -168,10 +168,12 @@ impl GridModel {
         let Some(name) = self.data.columns.get(index) else {
             return;
         };
+        let edits = self.edits.borrow();
         let longest = (0..self.row_count())
-            .filter_map(|row| self.cell(row, index).flatten())
+            .filter_map(|row| self.cell_ref(&edits, row, index).and_then(Cell::as_deref))
             .map(|value| value.chars().take(SHOWN_CHARS).count())
             .fold(name.chars().count().max(4), usize::max);
+        drop(edits);
         self.resize_column(index, column_width(longest));
     }
 
@@ -183,14 +185,17 @@ impl GridModel {
 
     /// The value shown in a cell: the edited one if there is one.
     pub fn cell(&self, row: usize, col: usize) -> Option<Cell> {
-        let e = self.edits.borrow();
+        self.cell_ref(&self.edits.borrow(), row, col).cloned()
+    }
+
+    fn cell_ref<'a>(&'a self, e: &'a Edits, row: usize, col: usize) -> Option<&'a Cell> {
         let n = self.data.rows.len();
         if row >= n {
-            return e.inserted.get(row - n).and_then(|(values, _)| values.get(col)).cloned();
+            return e.inserted.get(row - n).and_then(|(values, _)| values.get(col));
         }
         match e.changes.get(&row).and_then(|c| c.get(&col)) {
-            Some(v) => Some(v.clone()),
-            None => self.data.rows.get(row).and_then(|r| r.get(col)).cloned(),
+            Some(v) => Some(v),
+            None => self.data.rows.get(row).and_then(|r| r.get(col)),
         }
     }
 
@@ -395,7 +400,7 @@ impl Model for GridModel {
         let inserted = row.checked_sub(self.data.rows.len()).and_then(|i| e.inserted.get(i));
         let cells: Vec<GridCell> = (0..self.data.columns.len())
             .map(|c| {
-                let v = self.cell(row, c).flatten();
+                let v = self.cell_ref(&e, row, c).and_then(Cell::as_deref);
                 GridCell {
                     use_default: inserted.is_some_and(|(_, filled)| !filled.contains(&c)),
                     can_revert: changed.contains(&c) || inserted.is_some_and(|(_, filled)| filled.contains(&c)),

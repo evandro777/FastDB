@@ -109,8 +109,7 @@ pub(super) fn update_completion(app: &mut App, ui: &Main, automatic: bool) {
             .filter(|d| d.schema_loaded)
             .map(|d| (d.tables.as_slice(), d.schema.as_slice()))
             .unwrap_or_default();
-        app.completion = completion::complete(&text, caret, kind, &db, tables, fields);
-        app.completion.truncate(7);
+        app.completion = completion::complete(&text, caret, kind, &db, tables, fields, 7);
         app.completion_open = explicit || !app.completion.is_empty();
         ui.set_completion_index(0);
     }

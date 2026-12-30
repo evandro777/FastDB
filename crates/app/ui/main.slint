@@ -705,7 +705,7 @@ export component Main inherits Window {
                         min-width: 72px;
                         horizontal-stretch: 0;
                         accessible-label: @tr("Database");
-                        enabled: root.db-names.length > 0;
+                        enabled: root.db-names.length > 0 && !root.running;
                         model: root.db-names;
                         current-index <=> root.db-index;
                         selected(_) => { root.db-changed(root.db-index); }

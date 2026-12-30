@@ -108,24 +108,38 @@ pub(super) fn flatten(
 }
 
 pub(super) fn load_filter_tables(app: &mut App) {
-    if app.table_filter.is_empty() {
-        return;
-    }
     let Some(id) = &app.side else { return };
     let Some(ci) = app.conn_index(id) else { return };
     let Some(node) = app.nodes.get(id).filter(|node| node.session.is_some()) else {
         return;
     };
-    let waiting: Vec<_> = node
-        .dbs
-        .iter()
-        .enumerate()
-        .filter(|(_, db)| !db.loaded && !db.loading)
-        .map(|(di, _)| di)
-        .collect();
-    for di in waiting {
+    if let Some(di) = next_filter_db(node, &app.table_filter) {
         queue_tables(app, ci, di);
     }
+}
+
+fn next_filter_db(node: &ConnNode, filter: &str) -> Option<usize> {
+    // Let explicit loads finish first, and advance the search only while the filter is still active.
+    if filter.is_empty() || node.dbs.iter().any(|db| db.loading) {
+        return None;
+    }
+    node.dbs.iter().position(|db| !db.loaded)
+}
+
+#[cfg(test)]
+#[test]
+fn a_filter_only_advances_after_a_lookup_and_stops_when_cleared() {
+    let mut node = ConnNode {
+        dbs: vec![DbNode::default(), DbNode::default(), DbNode::default()],
+        ..Default::default()
+    };
+    assert_eq!(next_filter_db(&node, "customer"), Some(0));
+    node.dbs[0].loading = true;
+    assert_eq!(next_filter_db(&node, "customer"), None);
+    node.dbs[0].loading = false;
+    node.dbs[0].loaded = true;
+    assert_eq!(next_filter_db(&node, ""), None);
+    assert_eq!(next_filter_db(&node, "customer"), Some(1));
 }
 
 /// Lists the databases of a connection (once), on the connection's own session.

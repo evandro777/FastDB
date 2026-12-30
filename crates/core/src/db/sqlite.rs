@@ -95,22 +95,32 @@ impl Driver for Sqlite {
         let mut truncated = false;
         let mut binary = vec![false; n];
         let mut bytes = 0;
+        let readonly = stmt.readonly();
         let mut q = stmt.query([]).map_err(es)?;
         while let Some(r) = q.next().map_err(es)? {
+            if truncated {
+                continue;
+            }
             if rows.len() == max_rows {
                 truncated = true;
-                break;
+                if readonly {
+                    break;
+                }
+                // A write can produce RETURNING rows before its commit has succeeded.
+                continue;
             }
-            let row = (0..n).map(|i| {
-                let (value, repr) = cell(r.get_ref_unwrap(i));
-                binary[i] |= matches!(repr, CellRepr::Blob | CellRepr::InvalidText);
-                (value, repr)
-            });
+            let row = (0..n).map(|i| cell(r.get_ref_unwrap(i)));
             let (row, storage): (Vec<_>, Vec<_>) = row.unzip();
             bytes += super::result_row_bytes(&row);
             if bytes > super::MAX_BYTES {
                 truncated = true;
-                break;
+                if readonly {
+                    break;
+                }
+                continue;
+            }
+            for (flag, value) in binary.iter_mut().zip(&storage) {
+                *flag |= matches!(value, CellRepr::Blob | CellRepr::InvalidText);
             }
             rows.push(row);
             repr.push(storage);
@@ -213,6 +223,33 @@ mod tests {
         assert!(r.truncated);
         assert_eq!(r.rows, [[None]]);
         assert_eq!(rows(&mut *d, "SELECT note FROM person")[1], [Some(String::new())]);
+    }
+
+    #[test]
+    fn a_truncated_returning_result_still_checks_the_commit() {
+        let mut d = open();
+        d.execute("PRAGMA foreign_keys = ON", 1).unwrap();
+        d.execute(
+            "CREATE TABLE child (id INTEGER REFERENCES person(id) DEFERRABLE INITIALLY DEFERRED)",
+            1,
+        )
+        .unwrap();
+        let error = d
+            .execute("INSERT INTO child VALUES (1), (99) RETURNING id", 1)
+            .err()
+            .unwrap();
+        assert!(error.contains("FOREIGN KEY"), "{error}");
+        assert!(rows(&mut *d, "SELECT id FROM child").is_empty());
+
+        let Outcome::Rows(result) = d.execute("INSERT INTO child VALUES (1), (2) RETURNING id", 1).unwrap() else {
+            panic!("expected rows")
+        };
+        assert!(result.truncated);
+        assert_eq!(result.rows, [[Some("1".into())]]);
+        assert_eq!(
+            rows(&mut *d, "SELECT id FROM child ORDER BY id"),
+            [[Some("1".into())], [Some("2".into())]]
+        );
     }
 
     #[test]

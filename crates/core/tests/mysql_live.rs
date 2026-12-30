@@ -70,6 +70,7 @@ fn transactions_use_and_cut_results() {
     let (cfg, pw) = config();
     let mut d = db::connect(&cfg, &pw).expect("connect");
     assert!(!d.in_transaction());
+    assert_eq!(rows(&mut *d, "SELECT SLEEP(11)"), [[s("0")]]);
     // A server that defaults to autocommit off must not leave work waiting for a COMMIT nobody sees.
     d.execute("SET GLOBAL autocommit = 0", 1).unwrap();
     let mut other = db::connect(&cfg, &pw).expect("connect");
@@ -124,22 +125,8 @@ fn transactions_use_and_cut_results() {
     d.execute("USE information_schema", 1).unwrap();
     assert_eq!(d.current_db().as_deref(), Some("information_schema"));
 
-    // About a million rows: cut at 5, without waiting for the rest, and the session still works.
-    let big = "SELECT a.TABLE_NAME FROM COLUMNS a, COLUMNS b";
-    let started = Instant::now();
-    for _ in 0..3 {
-        let Outcome::Rows(r) = d.execute(big, 5).unwrap() else {
-            panic!("expected rows")
-        };
-        assert!(r.truncated && r.rows.len() == 5);
-        assert_eq!(rows(&mut *d, "SELECT 42"), [[s("42")]]);
-    }
-    println!("three cut results: {:?}", started.elapsed());
-    // A WITH query that only reads is cut the same way, and the session still works.
-    // Qualified: after a WITH, MariaDB does not find an unqualified information_schema table.
-    let with =
-        "WITH c AS (SELECT 1) SELECT a.TABLE_NAME FROM information_schema.COLUMNS a, information_schema.COLUMNS b";
-    let Outcome::Rows(r) = d.execute(with, 5).unwrap() else {
+    let many = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 100) SELECT i FROM n";
+    let Outcome::Rows(r) = d.execute(many, 5).unwrap() else {
         panic!("expected rows")
     };
     assert!(r.truncated && r.rows.len() == 5);
@@ -151,11 +138,51 @@ fn transactions_use_and_cut_results() {
     };
     assert!(r.truncated && r.rows.len() == 9, "{}", r.rows.len());
     assert_eq!(rows(&mut *d, "SELECT 42"), [[s("42")]]);
-    // A short result cut after the server already finished: the late KILL must not hit the next statement.
-    for _ in 0..50 {
-        d.execute("SELECT 1 UNION ALL SELECT 2", 1).unwrap();
-        assert_eq!(rows(&mut *d, "SELECT 42"), [[s("42")]]);
-    }
+}
+
+#[test]
+#[ignore]
+fn a_server_result_limit_preserves_function_writes_and_reports_later_errors() {
+    let (cfg, pw) = config();
+    let mut d = db::connect(&cfg, &pw).unwrap();
+    let schema = "fastdb_live_test_capped";
+    d.execute("DROP DATABASE IF EXISTS fastdb_live_test_capped", 1).unwrap();
+    d.execute("CREATE DATABASE fastdb_live_test_capped", 1).unwrap();
+    d.use_db(schema).unwrap();
+    d.execute("CREATE TABLE audit_log (id INT)", 1).unwrap();
+    d.execute(
+        concat!(
+            "CREATE FUNCTION record_id(i INT) RETURNS TEXT DETERMINISTIC MODIFIES SQL DATA ",
+            "BEGIN INSERT INTO audit_log VALUES (i); RETURN REPEAT('x', 60000); END"
+        ),
+        1,
+    )
+    .unwrap();
+    let Outcome::Rows(result) = d
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 100) SELECT record_id(i) FROM n",
+            1,
+        )
+        .unwrap()
+    else {
+        panic!("expected rows")
+    };
+    assert!(result.truncated);
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(rows(&mut *d, "SELECT COUNT(*) FROM audit_log"), [[s("100")]]);
+
+    d.execute(
+        concat!(
+            "CREATE PROCEDURE fail_late() BEGIN SELECT 1 UNION ALL SELECT 2; ",
+            "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'after the first result'; END"
+        ),
+        1,
+    )
+    .unwrap();
+    let error = d.execute("CALL fail_late()", 1).err().unwrap();
+    assert!(error.contains("after the first result"), "{error}");
+    assert_eq!(rows(&mut *d, "SELECT 42"), [[s("42")]]);
+    d.execute("DROP DATABASE fastdb_live_test_capped", 1).unwrap();
 }
 
 #[test]

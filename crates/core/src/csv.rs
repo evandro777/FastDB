@@ -15,7 +15,16 @@ where
 {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     // A link stays a link: its target is what gets replaced.
-    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = match fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            path.to_path_buf()
+        }
+        Err(e) => return Err(e),
+    };
     let (tmp, file) = loop {
         let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_file_name(format!(".fastdb-{}-{serial}.tmp", std::process::id()));
@@ -117,6 +126,25 @@ mod tests {
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no .tmp left");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn csv_export_keeps_links_and_refuses_a_missing_target() {
+        let dir = std::env::temp_dir().join(format!("fastdb-csv-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("report.csv");
+        let target = dir.join("target.csv");
+        std::os::unix::fs::symlink("target.csv", &link).unwrap();
+        let save = || super::save_rows(&link, &["id".into()], [[Some("1")]]);
+        assert_eq!(save().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read_link(&link).unwrap(), std::path::Path::new("target.csv"));
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::write(&target, "old").unwrap();
+        save().unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), std::path::Path::new("target.csv"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "id\r\n1\r\n");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

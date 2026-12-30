@@ -33,6 +33,7 @@ pub fn complete(
     db: &str,
     tables: &[String],
     fields: &[(String, String)],
+    limit: usize,
 ) -> Vec<Suggestion> {
     let caret = floor_char_boundary(text, caret.min(text.len()));
     if !code_at(text, caret, kind) {
@@ -62,7 +63,7 @@ pub fn complete(
             .is_some_and(|t| t.value.eq_ignore_ascii_case(db));
 
     if database_dot || takes_table(last.as_deref()) {
-        candidates.extend(tables.iter().cloned().map(|name| (name, Category::Table)));
+        candidates.extend(tables.iter().map(|name| (name.as_str(), Category::Table)));
     } else if last.as_deref() == Some(".") {
         let qualifier = before.iter().rev().nth(1).map(|t| t.value.as_str()).unwrap_or("");
         let table = table_bindings(&all_tokens)
@@ -77,44 +78,46 @@ pub fn complete(
             fields
                 .iter()
                 .filter(|(name, _)| name.eq_ignore_ascii_case(&table))
-                .map(|(_, name)| (name.clone(), Category::Field)),
+                .map(|(_, name)| (name.as_str(), Category::Field)),
         );
     } else {
         let aliases = table_bindings(&all_tokens);
-        let scoped: Vec<_> = fields
-            .iter()
-            .filter(|(table, _)| {
-                aliases.is_empty()
-                    || aliases.iter().any(|(name, alias)| {
-                        name.eq_ignore_ascii_case(table)
-                            || alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(table))
-                    })
-            })
-            .collect();
-        candidates.extend(scoped.into_iter().map(|(_, name)| (name.clone(), Category::Field)));
-        candidates.extend(tables.iter().cloned().map(|name| (name, Category::Table)));
-        candidates.extend(
-            functions(kind)
-                .iter()
-                .map(|name| (name.to_string(), Category::Function)),
-        );
-        candidates.extend(KEYWORDS.iter().map(|name| (name.to_string(), Category::Keyword)));
+        let scoped = fields.iter().filter(|(table, _)| {
+            aliases.is_empty()
+                || aliases.iter().any(|(name, alias)| {
+                    name.eq_ignore_ascii_case(table) || alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(table))
+                })
+        });
+        candidates.extend(scoped.map(|(_, name)| (name.as_str(), Category::Field)));
+        candidates.extend(tables.iter().map(|name| (name.as_str(), Category::Table)));
+        candidates.extend(functions(kind).iter().map(|&name| (name, Category::Function)));
+        candidates.extend(KEYWORDS.iter().map(|&name| (name, Category::Keyword)));
     }
 
     // A word typed in full gets no popup: it would take the Enter meant for a new line, and offering only the longer
     // names (`users` after `user`) would write another one.
     let typed = prefix.to_lowercase();
-    if candidates.iter().any(|(name, _)| name.to_lowercase() == typed) {
-        return Vec::new();
-    }
     let mut seen = std::collections::HashSet::new();
-    candidates
+    let mut matches = Vec::new();
+    for (name, category) in candidates {
+        let folded = (!name.is_ascii()).then(|| name.to_lowercase());
+        let compared = folded.as_deref().unwrap_or(name);
+        if compared.eq_ignore_ascii_case(&typed) {
+            return Vec::new();
+        }
+        if matches.len() < limit
+            && compared
+                .get(..typed.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(&typed))
+            && seen.insert(folded.unwrap_or_else(|| name.to_ascii_lowercase()))
+        {
+            matches.push((name, category));
+        }
+    }
+    matches
         .into_iter()
-        .filter(|(name, _)| name.to_lowercase().starts_with(&typed))
-        .filter(|(name, _)| seen.insert(name.to_lowercase()))
-        .take(100)
         .map(|(name, category)| Suggestion {
-            name,
+            name: name.to_owned(),
             category,
             replace: start..caret,
         })
@@ -375,7 +378,20 @@ mod tests {
         tables: &[String],
         fields: &[(String, String)],
     ) -> Vec<Suggestion> {
-        super::complete(text, caret, kind, "shop", tables, fields)
+        super::complete(text, caret, kind, "shop", tables, fields, 7)
+    }
+
+    #[test]
+    fn the_limit_counts_unique_matches_and_keeps_the_exact_match_rule() {
+        let sql = "SELECT * FROM ca";
+        let mut tables = vec!["cars".into(), "CARS".into(), "cats".into(), "carts".into()];
+        let found = super::complete(sql, sql.len(), Kind::MariaDb, "shop", &tables, &[], 2);
+        assert_eq!(
+            found.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["cars", "cats"]
+        );
+        tables.push("CA".into());
+        assert!(super::complete(sql, sql.len(), Kind::MariaDb, "shop", &tables, &[], 2).is_empty());
     }
 
     #[test]

@@ -148,18 +148,6 @@ pub fn first_word(sql: &str) -> &str {
     &rest[..end]
 }
 
-/// Whether the statement only reads, so a cut result can be killed on the server. Errs towards no: not killing costs
-/// time, killing a statement that writes loses the writes.
-pub fn only_reads(sql: &str) -> bool {
-    let first = first_word(sql);
-    first.eq_ignore_ascii_case("select")
-        || first.eq_ignore_ascii_case("with")
-            && tokens(sql, true).is_some_and(|t| {
-                !t.iter()
-                    .any(|t| ["insert", "update", "delete", "replace"].iter().any(|w| is_kw(t, w)))
-            })
-}
-
 /// Whether an UPDATE or DELETE may affect every row because it has no outer WHERE clause.
 /// Executable MySQL comments make the statement uncertain, so they trigger the guard too.
 pub fn needs_where_confirmation(sql: &str, mysql: bool) -> bool {
@@ -867,24 +855,6 @@ mod tests {
         ] {
             let sql = format!("CREATE PROCEDURE p() SELECT 1; {after_a_routine}");
             assert!(run_needs_where_confirmation(&sql, true), "{sql}");
-        }
-    }
-
-    #[test]
-    fn only_a_statement_that_cannot_write_counts_as_reading() {
-        for sql in [
-            "-- x\nSELECT 1",
-            "WITH c AS (SELECT 1) SELECT * FROM c WHERE a = 'delete'",
-        ] {
-            assert!(only_reads(sql), "{sql}");
-        }
-        for sql in [
-            "WITH c AS (SELECT 1) DELETE FROM t",
-            "with c as (select 1) update t set a = 1",
-            "WITH c AS (SELECT 'open",
-            "CALL p()",
-        ] {
-            assert!(!only_reads(sql), "{sql}");
         }
     }
 
