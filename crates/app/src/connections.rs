@@ -1,7 +1,104 @@
 //! Saved connections: the dialog (add, edit, test, choose a file) and deleting one.
 use super::*;
 
+pub(super) enum SecretWrite {
+    Set {
+        id: String,
+        label: String,
+        password: String,
+    },
+    Delete(String),
+}
+
+pub(super) struct SecretWriter {
+    queue: std::sync::mpsc::Sender<SecretWrite>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl SecretWriter {
+    pub(super) fn finish(self) {
+        drop(self.queue);
+        let _ = self.thread.join();
+    }
+}
+
+pub(super) fn queue_secret_write(app: &mut App, write: SecretWrite) {
+    if app.fixture {
+        return;
+    }
+    let queue = app.secret_writes.get_or_insert_with(|| {
+        let weak = app.weak.clone();
+        secret_writer(move |write| {
+            let result = match write {
+                SecretWrite::Set { id, label, password } => fastdb_core::secrets::set(&id, &label, &password),
+                SecretWrite::Delete(id) => fastdb_core::secrets::delete(&id),
+            };
+            if let Err(e) = result {
+                worker::push(&weak, Event::SecretFailed(e));
+            }
+        })
+    });
+    let _ = queue.queue.send(write);
+}
+
+fn secret_writer(mut write: impl FnMut(SecretWrite) + Send + 'static) -> SecretWriter {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        for next in rx {
+            write(next);
+        }
+    });
+    SecretWriter { queue: tx, thread }
+}
+
+#[cfg(test)]
+#[test]
+fn a_password_removal_waits_for_the_previous_save() {
+    let (resume, wait) = std::sync::mpsc::channel();
+    let (done, results) = std::sync::mpsc::channel();
+    let queue = secret_writer(move |write| match write {
+        SecretWrite::Set { .. } => {
+            wait.recv().unwrap();
+            done.send("set").unwrap();
+        }
+        SecretWrite::Delete(_) => done.send("delete").unwrap(),
+    });
+    assert!(
+        queue
+            .queue
+            .send(SecretWrite::Set {
+                id: "id".into(),
+                label: "test".into(),
+                password: "test".into(),
+            })
+            .is_ok()
+    );
+    assert!(queue.queue.send(SecretWrite::Delete("id".into())).is_ok());
+    resume.send(()).unwrap();
+    queue.finish();
+    assert_eq!(results.into_iter().collect::<Vec<_>>(), ["set", "delete"]);
+}
+
+#[cfg(test)]
+#[test]
+fn a_connection_password_is_deleted_only_after_settings_are_saved() {
+    let mut app = App::new(Settings::default(), Default::default(), false);
+    let (done, results) = std::sync::mpsc::channel();
+    app.secret_writes = Some(secret_writer(move |write| {
+        if let SecretWrite::Delete(id) = write {
+            done.send(id).unwrap();
+        }
+    }));
+    app.pending_secrets.push(SecretWrite::Delete("id".into()));
+    assert!(!app.persist_settings(|_| Err(std::io::Error::other("disk full"))));
+    assert!(matches!(app.pending_secrets.as_slice(), [SecretWrite::Delete(id)] if id == "id"));
+    assert!(app.autosave(|_| Ok(())));
+    app.secret_writes.take().unwrap().finish();
+    assert_eq!(results.into_iter().collect::<Vec<_>>(), ["id"]);
+}
+
 pub(super) fn open_connection_dialog(app: &mut App, ui: &Main, ci: Option<usize>) {
+    app.file_pick += 1;
     app.editing = ci.map(|i| app.settings.connections[i].id.clone());
     let cfg = ci.map_or_else(
         || ConnConfig {
@@ -28,7 +125,9 @@ pub(super) fn open_connection_dialog(app: &mut App, ui: &Main, ci: Option<usize>
     ui.set_c_has_password(ci.is_some());
     ui.set_c_forget_password(false);
     app.test_run += 1;
+    app.tested_form = None;
     ui.set_c_testing(false);
+    ui.set_c_test_ok(false);
     ui.set_c_test_message(SharedString::default());
     ui.set_connect_open(true);
 }
@@ -65,8 +164,12 @@ fn config_from_dialog(app: &App, ui: &Main) -> Result<ConnConfig, SharedString> 
             p => p.parse().map_err(|_| tr.invoke_bad_port())?,
         },
         user: ui.get_c_user().trim().to_string(),
-        database: ui.get_c_database().trim().to_string(),
-        path,
+        database: if kind == Kind::Sqlite {
+            String::new()
+        } else {
+            ui.get_c_database().trim().to_string()
+        },
+        path: if kind == Kind::Sqlite { path } else { String::new() },
     })
 }
 
@@ -86,8 +189,64 @@ pub(super) fn only_renamed(old: &ConnConfig, new: &ConnConfig) -> bool {
     } == *new
 }
 
+fn same_account(old: &ConnConfig, new: &ConnConfig) -> bool {
+    let port = |c: &ConnConfig| if c.port == 0 { c.kind.default_port() } else { c.port };
+    old.kind == new.kind && old.host == new.host && old.user == new.user && port(old) == port(new)
+}
+
+fn password_required(app: &App, ui: &Main, cfg: &ConnConfig) -> bool {
+    cfg.kind != Kind::Sqlite
+        && ui.get_c_password().is_empty()
+        && !ui.get_c_forget_password()
+        && app
+            .cfg(&cfg.id)
+            .is_some_and(|old| old.kind != Kind::Sqlite && !same_account(old, cfg))
+}
+
+fn connection_error(ui: &Main, message: SharedString) {
+    ui.set_c_testing(false);
+    ui.set_c_test_ok(false);
+    ui.set_c_test_message(message);
+}
+
+#[derive(PartialEq)]
+pub(super) struct TestForm {
+    kind: i32,
+    forget: bool,
+    fields: [SharedString; 6],
+}
+
+impl TestForm {
+    pub(super) fn from_ui(ui: &Main) -> Self {
+        Self {
+            kind: ui.get_c_kind(),
+            forget: ui.get_c_forget_password(),
+            fields: [
+                ui.get_c_host(),
+                ui.get_c_port(),
+                ui.get_c_user(),
+                ui.get_c_password(),
+                ui.get_c_database(),
+                ui.get_c_path(),
+            ],
+        }
+    }
+}
+
+pub(super) fn invalidate_connection_test(app: &mut App, ui: &Main) {
+    if app
+        .tested_form
+        .as_ref()
+        .is_some_and(|form| !ui.get_connect_open() || *form != TestForm::from_ui(ui))
+    {
+        app.tested_form = None;
+        app.test_run += 1;
+        connection_error(ui, SharedString::default());
+    }
+}
+
 pub(super) fn connect_save(app: &mut App, ui: &Main) {
-    let cfg = match config_from_dialog(app, ui) {
+    let mut cfg = match config_from_dialog(app, ui) {
         Ok(c) => c,
         Err(why) => {
             ui.set_c_test_ok(false);
@@ -95,6 +254,10 @@ pub(super) fn connect_save(app: &mut App, ui: &Main) {
             return;
         }
     };
+    if password_required(app, ui, &cfg) {
+        connection_error(ui, ui.global::<Tr>().invoke_new_account_password());
+        return;
+    }
     let password = ui.get_c_password().to_string();
     // A new name alone leaves running queries and open transactions alone.
     if password.is_empty()
@@ -109,40 +272,67 @@ pub(super) fn connect_save(app: &mut App, ui: &Main) {
         ui.invoke_focus_editor();
         return;
     }
-    app.stop_connection(&cfg.id);
-    // An existing connection keeps its saved password unless a new one was typed or it is to be removed. One that
-    // becomes a SQLite file has no use for it, and deleting the connection later would not look for it.
-    let was_server = app.cfg(&cfg.id).is_some_and(|c| c.kind != Kind::Sqlite);
-    if (ui.get_c_forget_password() && cfg.kind != Kind::Sqlite) || (was_server && cfg.kind == Kind::Sqlite) {
-        // Remembered as empty, so a session opened before the keyring is done does not read the old one.
-        app.typed_passwords.insert(cfg.id.clone(), String::new());
-        let (id, weak, fixture) = (cfg.id.clone(), app.weak.clone(), app.fixture);
-        std::thread::spawn(move || {
-            if !fixture && let Err(e) = fastdb_core::secrets::delete(&id) {
-                worker::push(&weak, Event::SecretFailed(e));
-            }
-        });
-    } else if !password.is_empty() && cfg.kind != Kind::Sqlite {
-        // The sessions opened below use it straight away, without waiting for the keyring.
+    commit_typing(app, ui);
+    let old_id = cfg.id.clone();
+    if app
+        .tabs
+        .iter()
+        .any(|t| t.conn.as_ref() == Some(&old_id) && t.pending() > 0)
+    {
+        connection_error(ui, ui.global::<Tr>().invoke_finish_pending());
+        return;
+    }
+    app.stop_connection(&old_id);
+    let old = app.cfg(&old_id);
+    let reset_database =
+        old.is_some_and(|old| !same_account(old, &cfg) || old.path != cfg.path || old.database != cfg.database);
+    let retire_secret = old.is_some_and(|old| {
+        (old.kind != Kind::Sqlite || cfg.kind != Kind::Sqlite)
+            && (!same_account(old, &cfg) || ui.get_c_forget_password())
+    });
+    if retire_secret {
+        // A fresh keyring ID prevents a new endpoint from reading the old password even if FastDB
+        // exits between saving the connection and changing the password in the keyring.
+        cfg.id = new_id();
+        app.typed_passwords.remove(&old_id);
+        app.pending_secrets.push(SecretWrite::Delete(old_id.clone()));
+    }
+    if !ui.get_c_forget_password() && !password.is_empty() && cfg.kind != Kind::Sqlite {
         app.typed_passwords.insert(cfg.id.clone(), password.clone());
-        let (id, label, weak) = (cfg.id.clone(), cfg.name.clone(), app.weak.clone());
-        std::thread::spawn(move || {
-            if let Err(e) = fastdb_core::secrets::set(&id, &label, &password) {
-                worker::push(&weak, Event::SecretFailed(e));
-            }
+        app.pending_secrets.push(SecretWrite::Set {
+            id: cfg.id.clone(),
+            label: cfg.name.clone(),
+            password,
         });
     }
-    match app.conn_index(&cfg.id) {
+    match app.conn_index(&old_id) {
         Some(i) => app.settings.connections[i] = cfg.clone(),
         None => app.settings.connections.push(cfg.clone()),
     }
-    app.save_settings();
-    // Whatever was open on the old settings starts over: its sessions reconnect with the new ones on the next use.
-    app.nodes.remove(&cfg.id);
-    for t in app.tabs.iter_mut().filter(|t| t.conn.as_ref() == Some(&cfg.id)) {
+    app.nodes.remove(&old_id);
+    for t in app.tabs.iter_mut().filter(|t| t.conn.as_ref() == Some(&old_id)) {
+        t.conn = Some(cfg.id.clone());
         t.session = None;
         // shortcut: saving a connection rolls back its tabs' open transactions without asking; ask first if it bites.
         t.in_transaction = false;
+        t.run += 1;
+        t.running = false;
+        t.shown = Shown::Nothing;
+        t.last = None;
+        t.result_job = None;
+        t.result_statement = None;
+        t.status_left = SharedString::default();
+        t.status_right = SharedString::default();
+        if reset_database {
+            t.db.clone_from(&cfg.database);
+            t.browse = None;
+        }
+    }
+    for t in app.closed.iter_mut().filter(|t| t.conn == old_id) {
+        t.conn.clone_from(&cfg.id);
+        if reset_database {
+            t.db.clone_from(&cfg.database);
+        }
     }
     // A tab that had no connection (the first one, before any was saved) takes this one.
     for t in app.tabs.iter_mut().filter(|t| t.conn.is_none()) {
@@ -165,18 +355,28 @@ pub(super) fn connect_test(app: &mut App, ui: &Main) {
             return;
         }
     };
+    if password_required(app, ui, &cfg) {
+        connection_error(ui, ui.global::<Tr>().invoke_new_account_password());
+        return;
+    }
     let forget = ui.get_c_forget_password();
     let typed = if forget {
         String::new()
     } else {
         ui.get_c_password().to_string()
     };
-    let (editing, weak) = (app.editing.clone().filter(|_| !forget), app.weak.clone());
+    let editing = app
+        .cfg(&cfg.id)
+        .filter(|old| !forget && same_account(old, &cfg))
+        .map(|old| old.id.clone());
+    let weak = app.weak.clone();
     // Sessions use a password typed this run before asking the keyring, so Test does too.
     let remembered = editing.as_ref().and_then(|id| app.typed_passwords.get(id)).cloned();
     ui.set_c_testing(true);
+    ui.set_c_test_ok(false);
     ui.set_c_test_message(SharedString::default());
     app.test_run += 1;
+    app.tested_form = Some(TestForm::from_ui(ui));
     let run = app.test_run;
     std::thread::spawn(move || {
         // Empty on an existing connection means "keep the saved one", so that is the one to try.
@@ -201,19 +401,23 @@ pub(super) fn connect_test(app: &mut App, ui: &Main) {
 }
 
 pub(super) fn connect_choose_file(app: &mut App) {
+    app.file_pick += 1;
+    let request = app.file_pick;
     let weak = app.weak.clone();
     std::thread::spawn(move || {
         let picked = rfd::FileDialog::new()
             .pick_file()
             .map(|p| p.to_string_lossy().into_owned());
         if let Some(p) = picked {
-            worker::push(&weak, Event::PickedFile(p));
+            worker::push(&weak, Event::PickedFile { request, path: p });
         }
     });
 }
 
 pub(super) fn delete_connection(app: &mut App, ui: &Main, id: &str) {
-    let had_password = app.cfg(id).is_some_and(|c| c.kind != Kind::Sqlite);
+    if app.cfg(id).is_some_and(|c| c.kind != Kind::Sqlite) {
+        app.pending_secrets.push(SecretWrite::Delete(id.to_owned()));
+    }
     app.forget_connection(id);
     let next = if app.side.as_deref() == Some(id) {
         app.settings.connections.first().map(|c| c.id.clone())
@@ -221,13 +425,5 @@ pub(super) fn delete_connection(app: &mut App, ui: &Main, id: &str) {
         app.side.clone()
     };
     show_connection(app, ui, next);
-    if !app.fixture && had_password {
-        let (id, weak) = (id.to_string(), app.weak.clone());
-        std::thread::spawn(move || {
-            if let Err(e) = fastdb_core::secrets::delete(&id) {
-                worker::push(&weak, Event::SecretFailed(e));
-            }
-        });
-    }
     refresh(app, ui);
 }

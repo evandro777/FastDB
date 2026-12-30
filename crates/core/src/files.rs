@@ -26,22 +26,24 @@ pub fn backup_path(path: &Path) -> PathBuf {
 /// Reads and parses `path`. A missing file gives the default; one that cannot be read (bad UTF-8, permissions) or parsed
 /// is moved to `backup_path` and the default is used, so the next save never overwrites what the user wrote.
 /// The flag says the file was read and parsed (false for a missing or backed-up one).
-pub fn read_or_backup<T: Default>(path: &Path, parse: impl FnOnce(&str) -> Result<T, String>) -> (T, bool) {
+pub fn read_or_backup<T: Default>(path: &Path, parse: impl FnOnce(&str) -> Result<T, String>) -> io::Result<(T, bool)> {
     let read = match fs::read_to_string(path) {
         Ok(text) => parse(&text).map(|v| (v, true)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return (T::default(), false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((T::default(), false)),
         Err(e) => Err(e.to_string()),
     };
-    read.unwrap_or_else(|e| {
-        let bad = backup_path(path);
-        eprintln!(
-            "{} is invalid ({e}); kept as {}, using defaults",
-            path.display(),
-            bad.display()
-        );
-        let _ = fs::rename(path, bad);
-        (T::default(), false)
-    })
+    let e = match read {
+        Ok(value) => return Ok(value),
+        Err(e) => e,
+    };
+    let bad = backup_path(path);
+    fs::rename(path, &bad).map_err(|rename| io::Error::new(rename.kind(), format!("{}: {rename}", path.display())))?;
+    eprintln!(
+        "{} is invalid ({e}); kept as {}, using defaults",
+        path.display(),
+        bad.display()
+    );
+    Ok((T::default(), false))
 }
 
 /// Creates `dir` (and parents) readable only by the user, and tightens one made by an older version (0755): the
@@ -134,11 +136,15 @@ mod tests {
         let dir = temp_dir("bad");
         let file = dir.join("p.json");
         let parse = |t: &str| t.parse::<u32>().map_err(|e| e.to_string());
-        assert_eq!(read_or_backup(&file, parse), (0, false), "missing: default, no backup");
+        assert_eq!(
+            read_or_backup(&file, parse).unwrap(),
+            (0, false),
+            "missing: default, no backup"
+        );
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         for text in ["first", "second"] {
             fs::write(&file, text).unwrap();
-            assert_eq!(read_or_backup(&file, parse), (0, false));
+            assert_eq!(read_or_backup(&file, parse).unwrap(), (0, false));
             assert!(!file.exists(), "moved aside, so the next save cannot overwrite it");
         }
         let mut kept: Vec<_> = fs::read_dir(&dir)
@@ -151,7 +157,22 @@ mod tests {
         let name = backup_path(Path::new("/x/p.json"));
         assert!(name.to_string_lossy().starts_with("/x/p.json.bad."));
         fs::write(&file, "7").unwrap();
-        assert_eq!(read_or_backup(&file, parse), (7, true), "a good file still loads");
+        assert_eq!(
+            read_or_backup(&file, parse).unwrap(),
+            (7, true),
+            "a good file still loads"
+        );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn backup_failure_preserves_the_original_and_returns_an_error() {
+        let dir = temp_dir("failed-backup");
+        // The original name fits; adding the backup suffix exceeds Linux's filename limit.
+        let file = dir.join("x".repeat(255));
+        fs::write(&file, "original").unwrap();
+        assert!(read_or_backup::<u32>(&file, |_| Err("invalid".into())).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

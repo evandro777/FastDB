@@ -4,7 +4,7 @@
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -55,7 +55,14 @@ pub enum Event {
     },
     Applied {
         tab: u64,
+        run: u64,
         result: Result<u64, String>,
+    },
+    ApplyPrepared {
+        generation: u64,
+        tab: u64,
+        grid: i32,
+        result: Result<crate::PreparedApply, String>,
     },
     Tested {
         /// `App::test_run` when Test was pressed: an answer for an older dialog or test is dropped.
@@ -70,7 +77,7 @@ pub enum Event {
         result: Result<(String, bool), String>,
     },
     /// The SQLite file chosen in the connection dialog.
-    PickedFile(String),
+    PickedFile { request: u64, path: String },
 }
 
 pub struct RunOutput {
@@ -110,14 +117,78 @@ pub fn push(weak: &slint::Weak<Main>, event: Event) {
 /// A job gets the live session, or the reason there is none (the connection failed), and answers with an event.
 type Job = Box<dyn FnOnce(Result<&mut dyn Driver, &str>) -> Event + Send>;
 
-/// Filled in by the session's thread once it is connected; Stop calls it from another thread.
-type Canceller = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
+#[derive(Default)]
+struct Cancellation {
+    state: Mutex<CancelState>,
+    finished: Condvar,
+}
+
+#[derive(Default)]
+struct CancelState {
+    callback: Option<Arc<dyn Fn() + Send + Sync>>,
+    active: bool,
+    pending: bool,
+}
+
+impl Cancellation {
+    fn begin(&self) {
+        self.state.lock().unwrap().active = true;
+    }
+
+    fn end(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.active = false;
+        // A server cancellation addresses the whole session. Its reply must arrive before a new job uses it.
+        drop(self.finished.wait_while(state, |s| s.pending).unwrap());
+    }
+
+    fn request(self: &Arc<Self>) {
+        let mut state = self.state.lock().unwrap();
+        if !state.active || state.pending {
+            return;
+        }
+        let Some(cancel) = state.callback.clone() else { return };
+        state.pending = true;
+        let shared = self.clone();
+        std::thread::spawn(move || {
+            cancel();
+            shared.state.lock().unwrap().pending = false;
+            shared.finished.notify_one();
+        });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_session_waits_for_a_delayed_stop_before_finishing_the_job() {
+    let shared = Arc::<Cancellation>::default();
+    let (started, first) = mpsc::channel();
+    let (release, second) = mpsc::channel();
+    let second = Mutex::new(second);
+    shared.state.lock().unwrap().callback = Some(Arc::new(move || {
+        started.send(()).unwrap();
+        second.lock().unwrap().recv().unwrap();
+    }));
+    shared.begin();
+    shared.request();
+    first.recv_timeout(Duration::from_secs(1)).unwrap();
+    let (finished, done) = mpsc::channel();
+    let end = std::thread::spawn(move || {
+        shared.end();
+        finished.send(()).unwrap();
+    });
+    let early = done.recv_timeout(Duration::from_millis(50));
+    release.send(()).unwrap();
+    end.join().unwrap();
+    assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+    done.recv().unwrap();
+}
 
 pub struct Session {
-    tx: mpsc::Sender<Job>,
+    tx: mpsc::Sender<(Job, bool)>,
     /// Set by Stop: the statements of a script that have not started are skipped.
     pub stop_requested: Arc<AtomicBool>,
-    canceller: Canceller,
+    canceller: Arc<Cancellation>,
 }
 
 impl Session {
@@ -125,8 +196,8 @@ impl Session {
     /// connection dialog: it is used as it is, because the keyring may not have it yet (it is saved on another thread
     /// at the same moment). Without one the password comes from the keyring, on this thread too (a D-Bus call).
     pub fn open(cfg: ConnConfig, weak: slint::Weak<Main>, password: Option<String>) -> Session {
-        let (tx, rx) = mpsc::channel::<Job>();
-        let canceller = Canceller::default();
+        let (tx, rx) = mpsc::channel::<(Job, bool)>();
+        let canceller = Arc::<Cancellation>::default();
         let shared = canceller.clone();
         std::thread::spawn(move || {
             let mut session = connect(&cfg, &weak, password.as_deref());
@@ -134,13 +205,19 @@ impl Session {
             // Asked after each job, because a dropped connection can no longer say.
             let mut in_transaction = false;
             // The loop ends when the Session is dropped (its sender closes): closing a tab frees the connection.
-            while let Ok(job) = rx.recv() {
+            while let Ok((job, allow_reconnect)) = rx.recv() {
+                shared.begin();
                 let reconnect = || {
                     let fresh = connect(&cfg, &weak, password.as_deref());
                     set_canceller(&shared, &fresh);
                     fresh
                 };
-                let event = step(&mut session, &mut in_transaction, reconnect, job);
+                let event = step(&mut session, &mut in_transaction, reconnect, job, allow_reconnect);
+                shared.end();
+                if matches!(&event, Event::Applied { result: Err(e), .. } if e == db::APPLY_UNKNOWN) {
+                    session = Err(db::APPLY_UNKNOWN.into());
+                    set_canceller(&shared, &session);
+                }
                 push(&weak, event);
             }
         });
@@ -152,37 +229,46 @@ impl Session {
     }
 
     pub fn submit(&self, job: impl FnOnce(Result<&mut dyn Driver, &str>) -> Event + Send + 'static) {
-        let _ = self.tx.send(Box::new(job));
+        let _ = self.tx.send((Box::new(job), true));
+    }
+
+    pub fn submit_apply(&self, job: impl FnOnce(Result<&mut dyn Driver, &str>) -> Event + Send + 'static) {
+        let _ = self.tx.send((Box::new(job), false));
     }
 
     /// Interrupts the running statement and skips the rest of the script. The interrupt opens a network connection
     /// for MySQL, so it runs on its own thread.
     pub fn stop(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
-        let canceller = self.canceller.clone();
-        std::thread::spawn(move || {
-            if let Some(cancel) = canceller.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                cancel();
-            }
-        });
+        self.canceller.request();
     }
 }
 
 type Connected = Result<Box<dyn Driver>, String>;
 
 /// One job on a session: reconnects first when needed, and notes whether a transaction is open afterwards.
-fn step(session: &mut Connected, in_transaction: &mut bool, reconnect: impl FnOnce() -> Connected, job: Job) -> Event {
+fn step(
+    session: &mut Connected,
+    in_transaction: &mut bool,
+    reconnect: impl FnOnce() -> Connected,
+    job: Job,
+    allow_reconnect: bool,
+) -> Event {
     // A server closes an idle connection (MySQL's wait_timeout) and one that failed to connect should get another
     // chance, so every job starts on a live connection.
     let alive = match session {
         Ok(d) => d.ping(),
         Err(_) => false,
     };
-    if !alive {
-        *session = reconnect();
-    }
     // A silent reconnect would let a COMMIT "succeed" after the server rolled the work back.
     let lost = !alive && std::mem::take(in_transaction);
+    if !alive {
+        *session = if allow_reconnect {
+            reconnect()
+        } else {
+            Err(db::STALE_RESULT.into())
+        };
+    }
     let mut event = match session {
         _ if lost => job(Err(db::LOST)),
         Ok(d) => job(Ok(&mut **d)),
@@ -203,8 +289,8 @@ fn step(session: &mut Connected, in_transaction: &mut bool, reconnect: impl FnOn
 /// The keyring problem is told once per run, not at every session and reconnect.
 static KEYRING_WARNED: AtomicBool = AtomicBool::new(false);
 
-fn set_canceller(shared: &Canceller, session: &Result<Box<dyn Driver>, String>) {
-    *shared.lock().unwrap_or_else(|e| e.into_inner()) = session.as_ref().ok().map(|d| d.canceller());
+fn set_canceller(shared: &Cancellation, session: &Result<Box<dyn Driver>, String>) {
+    shared.state.lock().unwrap().callback = session.as_ref().ok().map(|d| Arc::from(d.canceller()));
 }
 
 fn connect(cfg: &ConnConfig, weak: &slint::Weak<Main>, typed: Option<&str>) -> Result<Box<dyn Driver>, String> {
@@ -350,6 +436,11 @@ fn editable_table(d: &mut dyn Driver, r: &RowSet, (db_name, table, items): Sourc
     let no_transaction = !d.transactional(&db_name, &table);
     // Only SQLite (the one with a default schema) stores values of any type in a key.
     let untyped_key = d.default_schema().is_some() && cols.iter().any(|c| c.primary_key && is_untyped(&c.data_type));
+    let unsafe_key = pk.iter().any(|&i| {
+        r.binary[i]
+            || real[i].is_some_and(|c| is_binary_type(&c.data_type))
+            || r.rows.iter().any(|row| row[i].is_none())
+    });
     Some(TableRef {
         db: db_name,
         table,
@@ -358,11 +449,12 @@ fn editable_table(d: &mut dyn Driver, r: &RowSet, (db_name, table, items): Sourc
             .zip(&r.columns)
             .map(|(c, label)| c.map_or_else(|| label.clone(), |c| c.name.clone()))
             .collect(),
-        pk: if key_hidden || no_transaction || untyped_key {
+        pk: if key_hidden || no_transaction || untyped_key || unsafe_key {
             Vec::new()
         } else {
             pk
         },
+        original_columns: (0..real.len()).filter(|&i| real[i].is_some()).collect(),
         // A binary column is read-only too: its bytes are shown as text, and writing that text back would replace them.
         locked: real
             .iter()
@@ -372,6 +464,7 @@ fn editable_table(d: &mut dyn Driver, r: &RowSet, (db_name, table, items): Sourc
         key_hidden,
         no_transaction,
         untyped_key,
+        unsafe_key,
     })
 }
 
@@ -437,8 +530,13 @@ mod tests {
         fn current_db(&mut self) -> Option<String> {
             Some("staging".into())
         }
-        fn execute_bound(&mut self, _: &str, _: &[Cell]) -> db::Result<u64> {
-            unimplemented!()
+        fn execute_bound(&mut self, sql: &str, _: &[Cell]) -> db::Result<u64> {
+            match sql {
+                "BEGIN" => Ok(0),
+                "INSERT" => Ok(1),
+                "COMMIT" | "ROLLBACK" => Err("connection closed".into()),
+                _ => unreachable!("{sql}"),
+            }
         }
         fn canceller(&self) -> Box<dyn Fn() + Send + Sync> {
             Box::new(|| {})
@@ -473,13 +571,51 @@ mod tests {
             _ => panic!("not a run"),
         };
         let (mut session, mut open) = (fake(true, true), false);
-        let first = step(&mut session, &mut open, || panic!("alive: no reconnect"), job());
+        let first = step(&mut session, &mut open, || panic!("alive: no reconnect"), job(), true);
         assert_eq!(told(first), ("ran".to_string(), true));
         session = fake(false, true);
-        let next = step(&mut session, &mut open, || fake(true, false), job());
+        let next = step(&mut session, &mut open, || fake(true, false), job(), true);
         assert_eq!(told(next), (db::LOST.to_string(), false));
-        let after = step(&mut session, &mut open, || panic!("alive: no reconnect"), job());
+        let after = step(&mut session, &mut open, || panic!("alive: no reconnect"), job(), true);
         assert_eq!(told(after), ("ran".to_string(), false));
+    }
+
+    #[test]
+    fn apply_refuses_to_use_a_replacement_session() {
+        let mut session: Connected = Ok(Box::new(Fake {
+            alive: false,
+            open: false,
+        }));
+        let event = step(
+            &mut session,
+            &mut false,
+            || panic!("Apply must never reconnect"),
+            Box::new(|d| Event::Applied {
+                tab: 1,
+                run: 1,
+                result: Err(d.err().unwrap().into()),
+            }),
+            false,
+        );
+        assert!(matches!(event, Event::Applied { result: Err(e), .. } if e == db::STALE_RESULT));
+    }
+
+    #[test]
+    fn a_lost_commit_reply_is_reported_as_an_unknown_outcome() {
+        let mut d = Fake {
+            alive: true,
+            open: false,
+        };
+        let stmts = [db::Stmt {
+            sql: "INSERT".into(),
+            params: vec![],
+            one_row: true,
+            real_params: vec![],
+        }];
+        assert_eq!(
+            d.apply(&stmts, &AtomicBool::new(false), ("main", "person")),
+            Err(db::APPLY_UNKNOWN.into())
+        );
     }
 
     #[test]
@@ -586,7 +722,7 @@ mod tests {
         grid.set_cell(at, 1, Some("Dee".into()));
         let stmts = edits::build(Kind::Sqlite, &table, &grid.edit_list()).unwrap();
         assert_eq!(stmts.len(), 3);
-        assert_eq!(d.apply(&stmts, &AtomicBool::new(false)).unwrap(), 3);
+        assert_eq!(d.apply(&stmts, &AtomicBool::new(false), ("main", "person")).unwrap(), 3);
         let Outcome::Rows(r) = d.execute("SELECT id, name, note FROM person ORDER BY id", 10).unwrap() else {
             panic!()
         };
@@ -701,6 +837,67 @@ mod tests {
             assert!(is_binary_type(ty), "{ty}");
         }
         assert!(!is_binary_type("enum('habit','binary')"));
+    }
+
+    #[test]
+    fn a_lossy_or_null_sqlite_key_makes_the_grid_read_only() {
+        let mut d = open();
+        d.execute("CREATE TABLE keys (id TEXT PRIMARY KEY, note TEXT)", 1)
+            .unwrap();
+        d.execute("INSERT INTO keys VALUES (x'41', 'blob'), ('0x41', 'text'), (NULL, 'null'), (CAST(x'FF' AS TEXT), 'invalid')", 1).unwrap();
+        for value in ["blob", "null", "invalid"] {
+            let query = format!("SELECT * FROM keys WHERE note = '{value}'");
+            let table = run(&mut *d, &[&query], false).unwrap().table.unwrap();
+            assert!(table.unsafe_key && table.pk.is_empty(), "{value}");
+        }
+        let table = run(&mut *d, &["SELECT * FROM keys WHERE note = 'text'"], false)
+            .unwrap()
+            .table
+            .unwrap();
+        assert_eq!(table.pk, [0]);
+    }
+
+    #[test]
+    fn a_stale_edit_rolls_back_the_batch() {
+        let mut d = open();
+        d.execute("UPDATE person SET note = x'41' WHERE id = 2", 1).unwrap();
+        let out = run(&mut *d, &["SELECT * FROM person ORDER BY id"], false).unwrap();
+        let table = out.table.clone().unwrap();
+        let grid = GridModel::new(RowsData::new(out.rows.unwrap(), out.table, Kind::Sqlite));
+        grid.delete_row(0);
+        grid.set_cell(1, 1, Some("Boris".into()));
+        let stmts = edits::build(Kind::Sqlite, &table, &grid.edit_list()).unwrap();
+        // The stored bytes became text with the same display value while the grid was open.
+        d.execute("UPDATE person SET note = '0x41' WHERE id = 2", 1).unwrap();
+        assert_eq!(
+            d.apply(&stmts, &AtomicBool::new(false), ("main", "person")),
+            Err(db::NOT_FOUND.into())
+        );
+        let Outcome::Rows(result) = d
+            .execute("SELECT name, typeof(note) FROM person ORDER BY id", 10)
+            .unwrap()
+        else {
+            panic!("expected rows")
+        };
+        assert_eq!(result.rows.len(), 3);
+        assert_eq!(result.rows[0][0].as_deref(), Some("Ana"));
+        assert_eq!(result.rows[1][0].as_deref(), Some("Bo"));
+        assert_eq!(result.rows[1][1].as_deref(), Some("text"));
+    }
+
+    #[test]
+    fn apply_compares_real_and_binary_values_without_display_coercion() {
+        let mut d = open();
+        d.execute("CREATE TABLE sample (id REAL PRIMARY KEY, payload BLOB, note TEXT)", 1)
+            .unwrap();
+        d.execute("INSERT INTO sample VALUES (1.2345678901234567, x'FF', 'old')", 1)
+            .unwrap();
+        let out = run(&mut *d, &["SELECT * FROM sample"], false).unwrap();
+        let table = out.table.clone().unwrap();
+        let grid = GridModel::new(RowsData::new(out.rows.unwrap(), out.table, Kind::Sqlite));
+        grid.set_cell(0, 2, Some("new".into()));
+        let stmts = edits::build(Kind::Sqlite, &table, &grid.edit_list()).unwrap();
+        assert_eq!(d.apply(&stmts, &AtomicBool::new(false), ("main", "person")), Ok(1));
     }
 
     #[test]

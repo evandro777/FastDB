@@ -107,9 +107,9 @@ pub(super) fn update_completion(app: &mut App, ui: &Main, automatic: bool) {
             .and_then(|id| app.nodes.get(id))
             .and_then(|n| n.dbs.iter().find(|d| d.name == db))
             .filter(|d| d.schema_loaded)
-            .map(|d| (d.tables.clone(), d.schema.clone()))
+            .map(|d| (d.tables.as_slice(), d.schema.as_slice()))
             .unwrap_or_default();
-        app.completion = completion::complete(&text, caret, kind, &db, &tables, &fields);
+        app.completion = completion::complete(&text, caret, kind, &db, tables, fields);
         app.completion.truncate(7);
         app.completion_open = explicit || !app.completion.is_empty();
         ui.set_completion_index(0);

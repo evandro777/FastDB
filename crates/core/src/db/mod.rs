@@ -15,6 +15,18 @@ pub type Result<T> = std::result::Result<T, String>;
 /// One value: `None` is NULL, which is not the same as an empty string.
 pub type Cell = Option<String>;
 
+/// Storage information lost when a database value is rendered as text.
+#[derive(Clone, Copy, Default)]
+pub enum CellRepr {
+    #[default]
+    Text,
+    Integer,
+    Real,
+    Blob,
+    InvalidText,
+    ServerBytes,
+}
+
 /// A query stops here; browsing a table stops at `BROWSE_ROWS`.
 // shortcut: no paging, the rest of a big result is cut and flagged `truncated`; add LIMIT/OFFSET paging when needed.
 pub const MAX_ROWS: usize = 10_000;
@@ -87,6 +99,7 @@ pub struct RowSet {
     pub truncated: bool,
     /// Per column: some value shown was binary (written out as `0x…`), whatever the column's declared type says.
     pub binary: Vec<bool>,
+    pub repr: Vec<Vec<CellRepr>>,
 }
 
 pub enum Outcome {
@@ -100,6 +113,8 @@ pub enum Outcome {
 pub struct Stmt {
     pub sql: String,
     pub params: Vec<Cell>,
+    /// SQLite REAL parameters must be sent as doubles to preserve the read value exactly.
+    pub real_params: Vec<usize>,
     /// An edit of one row must change exactly one: a row that is gone (changed by someone else, or a key that does
     /// not match what was read) must not pass silently as "0 rows changed, applied".
     pub one_row: bool,
@@ -114,6 +129,10 @@ pub const IN_TRANSACTION: &str = "in-transaction";
 
 /// The answer to a job whose connection dropped with a transaction open: it was rolled back by the server.
 pub const LOST: &str = "connection-lost";
+pub const STALE_RESULT: &str = "stale-result";
+pub const EDIT_TARGET_CHANGED: &str = "edit-target-changed";
+pub const APPLY_UNKNOWN: &str = "apply-unknown";
+pub const APPLY_PARTIAL_ROLLBACK: &str = "apply-partial-rollback";
 
 /// One live session. A query tab owns one, so a slow query never blocks another tab, and `USE` and transactions
 /// stay inside the tab.
@@ -127,6 +146,9 @@ pub trait Driver: Send {
     fn execute(&mut self, sql: &str, max_rows: usize) -> Result<Outcome>;
     /// A statement with bound values; returns the rows it changed.
     fn execute_bound(&mut self, sql: &str, params: &[Cell]) -> Result<u64>;
+    fn execute_edit(&mut self, stmt: &Stmt) -> Result<u64> {
+        self.execute_bound(&stmt.sql, &stmt.params)
+    }
     /// Interrupts whatever this session is running. It is called from another thread.
     fn canceller(&self) -> Box<dyn Fn() + Send + Sync>;
     /// Whether the connection is still alive (a server closes an idle one). The session reconnects when it is not.
@@ -147,9 +169,23 @@ pub trait Driver: Send {
     fn transactional(&mut self, _db: &str, _table: &str) -> bool {
         true
     }
+    /// Called inside the edit transaction, before any writes.
+    fn check_edit_target(&mut self, db: &str, table: &str) -> Result<()> {
+        self.transactional(db, table)
+            .then_some(())
+            .ok_or_else(|| EDIT_TARGET_CHANGED.into())
+    }
+    fn commit_edits(&mut self) -> Result<()> {
+        self.execute_bound("COMMIT", &[]).map(|_| ())
+    }
+    fn rollback_edits(&mut self) -> Result<()> {
+        self.execute_bound("ROLLBACK", &[])
+            .map(|_| ())
+            .map_err(|_| APPLY_UNKNOWN.into())
+    }
     /// All or nothing. `stop` is Stop: it is checked between statements, where interrupting the server does nothing,
     /// and ends in `Err("")` like a stopped run.
-    fn apply(&mut self, stmts: &[Stmt], stop: &AtomicBool) -> Result<u64> {
+    fn apply(&mut self, stmts: &[Stmt], stop: &AtomicBool, target: (&str, &str)) -> Result<u64> {
         let stopped = || stop.load(Ordering::SeqCst);
         if stopped() {
             return Err(String::new());
@@ -160,11 +196,12 @@ pub trait Driver: Send {
         self.execute_bound("BEGIN", &[])?;
         let mut changed = 0;
         let mut run = || -> Result<()> {
+            self.check_edit_target(target.0, target.1)?;
             for s in stmts {
                 if stopped() {
                     return Err(String::new());
                 }
-                match self.execute_bound(&s.sql, &s.params)? {
+                match self.execute_edit(s)? {
                     n if s.one_row && n != 1 => return Err(NOT_FOUND.to_string()),
                     n => changed += n,
                 }
@@ -172,15 +209,28 @@ pub trait Driver: Send {
             if stopped() {
                 return Err(String::new());
             }
-            // A failed COMMIT can leave the transaction open, holding locks and the changes reported as lost.
-            self.execute_bound("COMMIT", &[]).map(|_| ())
+            Ok(())
         };
         if let Err(e) = run() {
-            let _ = self.execute_bound("ROLLBACK", &[]);
+            self.rollback_edits()?;
             return Err(if stopped() { String::new() } else { e });
+        }
+        if let Err(e) = self.commit_edits() {
+            // A server error may leave the transaction open. If rollback cannot be confirmed, the
+            // original commit might already have succeeded and repeating the batch is unsafe.
+            if e != APPLY_UNKNOWN {
+                self.rollback_edits()?;
+            }
+            return Err(e);
         }
         Ok(changed)
     }
+}
+
+fn result_row_bytes(row: &[Cell]) -> usize {
+    2 * size_of::<Vec<Cell>>()
+        + row.len() * (size_of::<Cell>() + size_of::<CellRepr>())
+        + row.iter().flatten().map(String::len).sum::<usize>()
 }
 
 pub fn connect(cfg: &ConnConfig, password: &str) -> Result<Box<dyn Driver>> {

@@ -63,13 +63,16 @@ fn grid(columns: &[&str], rows: Vec<Vec<Cell>>, kind: Kind, key: bool, cut: bool
         table: "customers".into(),
         columns: names.clone(),
         pk: if key { vec![0] } else { vec![] },
+        original_columns: (0..names.len()).collect(),
         locked: vec![],
         key_hidden: false,
         no_transaction: false,
         untyped_key: false,
+        unsafe_key: false,
     };
     let set = RowSet {
         binary: vec![false; names.len()],
+        repr: vec![],
         columns: names,
         rows,
         truncated: cut,

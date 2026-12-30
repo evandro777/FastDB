@@ -8,7 +8,6 @@ use code_edit_slint::keys::{Clipboard, KeyOutcome, ctrl_letter, handle_key, spec
 use fastdb_core::settings::{SavedTab, Settings};
 use fastdb_core::{
     completion::{self, Suggestion},
-    csv,
     db::{self, BROWSE_ROWS, ConnConfig, Kind, edits},
     editor::{Editor, FrameOpts, Mods, Rect, RowSpan},
     highlight, sql,
@@ -37,6 +36,8 @@ use tree::{
 use worker::{EVENTS, Event, Session};
 
 const MULTI_CLICK: Duration = Duration::from_millis(400);
+const CLOSED_TAB_LIMIT: usize = 20;
+const CLOSED_TEXT_LIMIT: usize = 16 * 1024 * 1024;
 /// What a tab shows below its editor.
 enum Shown {
     Nothing,
@@ -168,12 +169,15 @@ enum Confirm {
     },
     /// Close the window although edits are pending.
     Quit,
+    QuitUnsaved,
     /// Only informs: the dialog has an OK and nothing to do after it.
     Info,
 }
 
 struct App {
     settings: Settings,
+    settings_dirty: bool,
+    settings_load_error: Option<SharedString>,
     /// A fixture run (scripts/ui-snapshot.sh) never writes the real settings.
     fixture: bool,
     weak: slint::Weak<Main>,
@@ -196,7 +200,8 @@ struct App {
     last_tab_click: Option<(Instant, u64)>,
     confirm: Option<Confirm>,
     /// The statements the Apply dialog is showing, kept to run them when it is confirmed.
-    to_apply: Option<Vec<db::Stmt>>,
+    to_apply: Option<(u64, i32, Vec<db::Stmt>)>,
+    apply_generation: u64,
     /// What is in the open cell editor and not yet a pending change: (tab id, row, column, text).
     typing: Option<(u64, usize, usize, String)>,
     /// The connection the dialog is editing (None: a new one).
@@ -205,6 +210,8 @@ struct App {
     /// keyring is being written on another thread at that moment and may not have it yet, and a desktop with no
     /// keyring would otherwise lose it at once. Kept in memory only, and dropped when the connection is deleted.
     typed_passwords: std::collections::HashMap<String, String>,
+    secret_writes: Option<connections::SecretWriter>,
+    pending_secrets: Vec<connections::SecretWrite>,
     /// Tabs closed this run, newest last, for Ctrl+Shift+T.
     closed: Vec<SavedTab>,
     /// The one model behind the sidebar tree, kept for the whole run (see `sync_rows`).
@@ -221,6 +228,8 @@ struct App {
     binding: Option<(u64, Job, Values)>,
     /// Which connection test the dialog is waiting for.
     test_run: u64,
+    tested_form: Option<connections::TestForm>,
+    file_pick: u64,
     /// The last value given to each parameter, until the app quits. Memory only: a value can be private.
     bind_values: std::collections::HashMap<String, String>,
 }
@@ -241,6 +250,8 @@ impl App {
         let mut app = Self {
             side,
             settings,
+            settings_dirty: false,
+            settings_load_error: None,
             fixture,
             weak,
             tabs: Vec::new(),
@@ -256,9 +267,12 @@ impl App {
             last_tab_click: None,
             confirm: None,
             to_apply: None,
+            apply_generation: 0,
             typing: None,
             editing: None,
             typed_passwords: Default::default(),
+            secret_writes: None,
+            pending_secrets: Vec::new(),
             closed: Vec::new(),
             tree_model: Rc::default(),
             completion: Vec::new(),
@@ -269,6 +283,8 @@ impl App {
             table_filter: String::new(),
             binding: None,
             test_run: 0,
+            tested_form: None,
+            file_pick: 0,
             bind_values: Default::default(),
         };
         // A fixture run shows canned data, never the real saved tabs. A tab whose connection was deleted is dropped.
@@ -287,21 +303,75 @@ impl App {
 
     /// Saves when the tabs differ from what was saved (true if it did). Called on a timer, so a crash or a logout
     /// loses only the last few seconds of typing.
-    fn autosave(&mut self) -> bool {
-        let changed = self.saved_tabs() != self.settings.tabs;
-        if changed {
-            self.save_settings();
+    fn autosave(&mut self, write: impl FnOnce(&Settings) -> std::io::Result<()>) -> bool {
+        let tabs = self.saved_tabs();
+        self.settings_dirty |= tabs != self.settings.tabs;
+        if !self.settings_dirty {
+            return false;
         }
-        changed
+        self.settings.tabs = tabs;
+        self.persist_settings(write)
     }
 
     /// Saves the settings with the current connection and tabs.
-    fn save_settings(&mut self) {
-        self.settings.last_connection = self.side.clone().unwrap_or_default();
+    fn save_settings(&mut self) -> bool {
         self.settings.tabs = self.saved_tabs();
-        if !self.fixture {
-            self.settings.save();
+        self.persist_settings(Settings::save)
+    }
+
+    fn save_window(&mut self, ui: &Main) -> bool {
+        self.settings.maximized = ui.window().is_maximized();
+        if let Some((w, h, x, y)) = instance::normal_geometry(ui.window()) {
+            let s = &mut self.settings;
+            (s.width, s.height, s.x, s.y) = (w, h, Some(x), Some(y));
         }
+        self.settings.theme = theme_name(ui.get_color_scheme_index()).into();
+        self.settings.sidebar_width = ui.get_sidebar_width();
+        self.save_settings()
+    }
+
+    fn can_quit(&mut self, ui: &Main) -> bool {
+        if self.save_window(ui) {
+            return true;
+        }
+        let tr = ui.global::<Tr>();
+        ask(
+            self,
+            ui,
+            Confirm::QuitUnsaved,
+            tr.invoke_quit_title(),
+            ui.get_settings_save_error(),
+            tr.invoke_quit_label(),
+        );
+        false
+    }
+
+    fn persist_settings(&mut self, write: impl FnOnce(&Settings) -> std::io::Result<()>) -> bool {
+        self.settings.last_connection = self.side.clone().unwrap_or_default();
+        if let Some(reason) = &self.settings_load_error {
+            self.settings_dirty = true;
+            if let Some(ui) = self.weak.upgrade() {
+                ui.set_settings_save_error(reason.clone());
+            }
+            return false;
+        }
+        let error = if self.fixture {
+            None
+        } else {
+            write(&self.settings).err()
+        };
+        self.settings_dirty = error.is_some();
+        if !self.settings_dirty {
+            for write in std::mem::take(&mut self.pending_secrets) {
+                connections::queue_secret_write(self, write);
+            }
+        }
+        if let Some(ui) = self.weak.upgrade() {
+            ui.set_settings_save_error(error.map_or_else(SharedString::default, |e| {
+                ui.global::<Tr>().invoke_settings_save_failed(e.to_string().into())
+            }));
+        }
+        !self.settings_dirty
     }
 
     fn saved_tabs(&self) -> Vec<SavedTab> {
@@ -350,7 +420,25 @@ impl App {
         self.typed_passwords.remove(id);
         self.selected = None;
         self.tabs.retain(|t| t.conn.as_deref() != Some(id));
+        self.closed.retain(|t| t.conn != id);
         self.save_settings();
+    }
+
+    fn remember_closed(&mut self, conn: String, tab: &QueryTab) {
+        let text = tab.editor.buf.text();
+        if text.len() > CLOSED_TEXT_LIMIT {
+            return;
+        }
+        let mut bytes = text.len() + self.closed.iter().map(|tab| tab.text.len()).sum::<usize>();
+        while self.closed.len() >= CLOSED_TAB_LIMIT || bytes > CLOSED_TEXT_LIMIT {
+            bytes -= self.closed.remove(0).text.len();
+        }
+        self.closed.push(SavedTab {
+            conn,
+            db: tab.db.clone(),
+            title: tab.title.clone(),
+            text: text.to_string(),
+        });
     }
 
     /// What to send after an Apply: the query that made the grid (always a single SELECT), never the editor's text.
@@ -734,6 +822,8 @@ fn refresh_result(app: &App, ui: &Main) {
                         tr.invoke_key_hidden()
                     } else if t.untyped_key {
                         tr.invoke_untyped_key()
+                    } else if t.unsafe_key {
+                        tr.invoke_unsafe_key()
                     } else {
                         tr.invoke_no_key()
                     }
@@ -963,12 +1053,7 @@ fn remove_tab(app: &mut App, ui: &Main, index: usize) {
         .clone()
         .filter(|_| !tab.editor.buf.text().trim().is_empty() || tab.title.is_some())
     {
-        app.closed.push(SavedTab {
-            conn,
-            db: tab.db.clone(),
-            title: tab.title.clone(),
-            text: tab.editor.buf.text().to_string(),
-        });
+        app.remember_closed(conn, &tab);
     }
     // Dropping the session closes its thread and connection; a query still running is interrupted first.
     if let (true, Some(s)) = (tab.running, &tab.session) {
@@ -1151,17 +1236,115 @@ fn edits_changed(app: &mut App, ui: &Main) {
     }
 }
 
+pub(crate) struct PreparedApply {
+    stmts: Vec<db::Stmt>,
+    preview: String,
+    inserts: i32,
+    updates: i32,
+    deletes: i32,
+}
+
 fn apply_request(app: &mut App, ui: &Main) {
     commit_typing(app, ui);
     let Some(g) = app.editable_grid() else { return };
     let Some(table) = &g.data.table else { return };
-    let list = g.edit_list();
-    if list.is_empty() {
+    if g.pending() == 0 {
         return;
     }
-    let stmts = match edits::build(g.data.kind, table, &list) {
-        Ok(s) => s,
+    ui.set_apply_count(g.pending() as i32);
+    let tr = ui.global::<Tr>();
+    ui.set_apply_target(tr.invoke_apply_target(
+        g.data.kind.quote(&table.db).into(),
+        g.data.kind.quote(&table.table).into(),
+    ));
+    ui.set_apply_inserts(0);
+    ui.set_apply_updates(0);
+    ui.set_apply_deletes(0);
+    ui.set_apply_sql(tr.invoke_preparing_apply());
+    ui.set_apply_ready(false);
+    app.to_apply = None;
+    app.apply_generation += 1;
+    let generation = app.apply_generation;
+    let tab = app.tab().id;
+    let grid = g.serial();
+    let kind = g.data.kind;
+    let table = table.clone();
+    let snapshot = g.edit_snapshot();
+    let prepare = move || {
+        let list = snapshot();
+        let stmts = edits::build(kind, &table, &list)?;
+        let (mut inserts, mut updates, mut deletes) = (0, 0, 0);
+        for edit in list {
+            match edit {
+                edits::RowEdit::Insert(_) => inserts += 1,
+                edits::RowEdit::Update { .. } => updates += 1,
+                edits::RowEdit::Delete { .. } => deletes += 1,
+            }
+        }
+        let mut preview = String::new();
+        for stmt in &stmts {
+            let line = edits::preview(kind, stmt);
+            if preview.len() + line.len() > 64_000 {
+                preview.push('…');
+                break;
+            }
+            preview.push_str(&line);
+            preview.push_str(";\n");
+        }
+        Ok(PreparedApply {
+            stmts,
+            preview,
+            inserts,
+            updates,
+            deletes,
+        })
+    };
+    ui.set_apply_open(true);
+    if app.fixture {
+        apply_prepared(app, ui, generation, tab, grid, prepare());
+    } else {
+        let weak = app.weak.clone();
+        std::thread::spawn(move || {
+            worker::push(
+                &weak,
+                Event::ApplyPrepared {
+                    generation,
+                    tab,
+                    grid,
+                    result: prepare(),
+                },
+            );
+        });
+    }
+}
+
+fn apply_prepared(
+    app: &mut App,
+    ui: &Main,
+    generation: u64,
+    tab: u64,
+    grid: i32,
+    result: Result<PreparedApply, String>,
+) {
+    if generation != app.apply_generation || !ui.get_apply_open() {
+        return;
+    }
+    let current = app.tab();
+    if current.id != tab || current.grid().is_none_or(|g| g.serial() != grid) {
+        ui.set_apply_open(false);
+        return;
+    }
+    match result {
+        Ok(prepared) => {
+            ui.set_apply_sql(prepared.preview.into());
+            ui.set_apply_inserts(prepared.inserts);
+            ui.set_apply_updates(prepared.updates);
+            ui.set_apply_deletes(prepared.deletes);
+            app.to_apply = Some((tab, grid, prepared.stmts));
+            ui.set_apply_ready(true);
+        }
         Err(why) => {
+            ui.set_apply_open(false);
             let tr = ui.global::<Tr>();
             ask(
                 app,
@@ -1171,33 +1354,8 @@ fn apply_request(app: &mut App, ui: &Main) {
                 why.into(),
                 tr.invoke_ok(),
             );
-            return;
-        }
-    };
-    let preview: Vec<String> = stmts
-        .iter()
-        .map(|s| format!("{};", edits::preview(g.data.kind, s)))
-        .collect();
-    ui.set_apply_sql(preview.join("\n").into());
-    ui.set_apply_count(g.pending() as i32);
-    let (mut inserts, mut updates, mut deletes) = (0, 0, 0);
-    for edit in &list {
-        match edit {
-            edits::RowEdit::Insert(_) => inserts += 1,
-            edits::RowEdit::Update { .. } => updates += 1,
-            edits::RowEdit::Delete { .. } => deletes += 1,
         }
     }
-    let tr = ui.global::<Tr>();
-    ui.set_apply_target(tr.invoke_apply_target(
-        g.data.kind.quote(&table.db).into(),
-        g.data.kind.quote(&table.table).into(),
-    ));
-    ui.set_apply_inserts(inserts);
-    ui.set_apply_updates(updates);
-    ui.set_apply_deletes(deletes);
-    app.to_apply = Some(stmts);
-    ui.set_apply_open(true);
 }
 
 fn discard_request(app: &mut App, ui: &Main) {
@@ -1223,11 +1381,21 @@ fn discard_request(app: &mut App, ui: &Main) {
 }
 
 fn apply_confirm(app: &mut App, ui: &Main) {
-    let Some(stmts) = app.to_apply.take() else { return };
+    let Some((tab_id, grid, stmts)) = app.to_apply.take() else {
+        return;
+    };
     let tab = app.tab();
-    if tab.running {
+    if tab.running || tab.id != tab_id {
         return;
     }
+    let Some(table) = tab
+        .grid()
+        .filter(|g| g.serial() == grid)
+        .and_then(|g| g.data.table.as_ref())
+    else {
+        return;
+    };
+    let (database, table) = (table.db.clone(), table.table.clone());
     let Some(session) = &tab.session else {
         // Saving the connection dropped the session; the edits may belong to another server now.
         let tr = ui.global::<Tr>();
@@ -1243,20 +1411,28 @@ fn apply_confirm(app: &mut App, ui: &Main) {
         return;
     };
     let id = tab.id;
+    tab.run += 1;
+    let run = tab.run;
     tab.running = true;
     let stop = session.stop_requested.clone();
     stop.store(false, std::sync::atomic::Ordering::SeqCst);
-    session.submit(move |d| Event::Applied {
+    session.submit_apply(move |d| Event::Applied {
         tab: id,
-        result: d.map_err(str::to_string).and_then(|d| d.apply(&stmts, &stop)),
+        run,
+        result: d
+            .map_err(str::to_string)
+            .and_then(|d| d.apply(&stmts, &stop, (&database, &table))),
     });
     refresh_tabs(app, ui);
     ui.set_running(true);
 }
 
-fn applied(app: &mut App, ui: &Main, tab_id: u64, result: Result<u64, String>) {
+fn applied(app: &mut App, ui: &Main, tab_id: u64, run: u64, result: Result<u64, String>) {
     let tr = ui.global::<Tr>();
     let Some(tab) = app.tab_by_id(tab_id) else { return };
+    if tab.run != run {
+        return;
+    }
     tab.running = false;
     match result {
         Ok(n) => {
@@ -1272,14 +1448,22 @@ fn applied(app: &mut App, ui: &Main, tab_id: u64, result: Result<u64, String>) {
         // Stopped: nothing was written, and the edits are still there.
         Err(e) if e.is_empty() => tab.status_left = tr.invoke_stopped(),
         Err(e) => {
-            if e == db::LOST {
+            if matches!(
+                e.as_str(),
+                db::LOST | db::STALE_RESULT | db::EDIT_TARGET_CHANGED | db::APPLY_UNKNOWN | db::APPLY_PARTIAL_ROLLBACK
+            ) {
                 tab.in_transaction = false;
+                tab.session = None;
             }
-            // Nothing was kept; the pending edits stay in the grid so they can be looked at again.
+            // Keep the staged edits visible for review, including when the commit outcome is unknown.
             let why: SharedString = match e.as_str() {
                 db::NOT_FOUND => tr.invoke_row_gone(),
                 db::IN_TRANSACTION => tr.invoke_in_transaction(),
                 db::LOST => tr.invoke_lost(),
+                db::STALE_RESULT => tr.invoke_connection_changed(),
+                db::EDIT_TARGET_CHANGED => tr.invoke_edit_target_changed(),
+                db::APPLY_UNKNOWN => tr.invoke_apply_unknown(),
+                db::APPLY_PARTIAL_ROLLBACK => tr.invoke_apply_partial_rollback(),
                 _ => e.into(),
             };
             ask(
@@ -1304,12 +1488,7 @@ fn export_csv(app: &mut App, ui: &Main) {
         refresh_result(app, ui);
         return;
     };
-    // What the grid shows, pending edits included, copied so the file is written off the UI thread.
-    let columns = g.data.columns.clone();
-    let rows: Vec<Vec<db::Cell>> = (0..g.row_count())
-        .filter(|&r| !g.is_deleted(r))
-        .map(|r| (0..columns.len()).map(|c| g.cell(r, c).flatten()).collect())
-        .collect();
+    let save = g.csv_snapshot();
     let (weak, cut, tab) = (app.weak.clone(), g.data.truncated, app.tab().id);
     std::thread::spawn(move || {
         let Some(path) = rfd::FileDialog::new()
@@ -1319,7 +1498,7 @@ fn export_csv(app: &mut App, ui: &Main) {
         else {
             return;
         };
-        let result = csv::save(&path, &columns, &rows)
+        let result = save(&path)
             .map(|()| (path.to_string_lossy().into_owned(), cut))
             .map_err(|e| e.to_string());
         worker::push(&weak, Event::Exported { tab, result });
@@ -1437,10 +1616,18 @@ fn handle_event(app: &mut App, ui: &Main, event: Event) {
             in_transaction,
             database,
         } => ran(app, ui, tab, run, result, in_transaction, database),
-        Event::Applied { tab, result } => applied(app, ui, tab, result),
-        // Another dialog or a newer test has taken its place.
-        Event::Tested { run, .. } if run != app.test_run => {}
-        Event::Tested { result, .. } => {
+        Event::ApplyPrepared {
+            generation,
+            tab,
+            grid,
+            result,
+        } => apply_prepared(app, ui, generation, tab, grid, result),
+        Event::Applied { tab, run, result } => applied(app, ui, tab, run, result),
+        Event::Tested { run, result } => {
+            connections::invalidate_connection_test(app, ui);
+            if run != app.test_run || app.tested_form.is_none() {
+                return;
+            }
             ui.set_c_testing(false);
             ui.set_c_test_ok(result.is_ok());
             ui.set_c_test_message(result.err().map_or_else(|| tr.invoke_connected(), SharedString::from));
@@ -1453,7 +1640,14 @@ fn handle_event(app: &mut App, ui: &Main, event: Event) {
             why.into(),
             tr.invoke_ok(),
         ),
-        Event::PickedFile(path) => ui.set_c_path(path.into()),
+        Event::PickedFile { request, path }
+            if request == app.file_pick
+                && ui.get_connect_open()
+                && Kind::ALL.get(ui.get_c_kind() as usize) == Some(&Kind::Sqlite) =>
+        {
+            ui.set_c_path(path.into());
+        }
+        Event::PickedFile { .. } => {}
         // On the tab that was exported, which may not be the one on screen by now.
         Event::Exported { tab, result } => {
             let text = match result {
@@ -1561,7 +1755,10 @@ fn main() {
     // backend is selected and before the window exists. It only fails without a platform, and then nothing runs.
     let _ = slint::set_xdg_app_id(std::env::var("FLATPAK_ID").unwrap_or_else(|_| "io.github.evandro777.FastDB".into()));
 
-    let settings = Settings::load();
+    let (settings, load_error) = match Settings::load() {
+        Ok(settings) => (settings, None),
+        Err(e) => (Settings::default(), Some(e.to_string())),
+    };
     let ui = Main::new().unwrap();
     // Take the socket now that the window exists; a later start sends "show" and this window is raised.
     if !fixture_run {
@@ -1584,6 +1781,11 @@ fn main() {
     let pos = settings.x.zip(settings.y);
 
     let app = Rc::new(RefCell::new(App::new(settings, ui.as_weak(), fixture_run)));
+    if let Some(error) = load_error {
+        let message = ui.global::<Tr>().invoke_settings_backup_failed(error.into());
+        ui.set_settings_save_error(message.clone());
+        app.borrow_mut().settings_load_error = Some(message);
+    }
     ui.set_tree(app.borrow().tree_model.clone().into());
     #[cfg(debug_assertions)]
     if let Some(mode) = fixture_mode {
@@ -1825,10 +2027,14 @@ fn main() {
     on!(ui, app, on_discard, |a, ui| discard_request(&mut a, &ui));
     on!(ui, app, on_apply_request, |a, ui| apply_request(&mut a, &ui));
     on!(ui, app, on_apply_confirm, |a, ui| apply_confirm(&mut a, &ui));
+    on!(ui, app, on_apply_dismissed, |a, _ui| a.to_apply = None);
 
     // The dialogs.
     on!(ui, app, on_connect_save, |a, ui| connect_save(&mut a, &ui));
     on!(ui, app, on_connect_test, |a, ui| connect_test(&mut a, &ui));
+    on!(ui, app, on_connect_fields_changed, |a, ui| {
+        connections::invalidate_connection_test(&mut a, &ui)
+    });
     on!(ui, app, on_connect_choose_file, |a, _ui| connect_choose_file(&mut a));
     on!(ui, app, on_confirm_accepted, |a, ui| {
         match a.confirm.take() {
@@ -1853,6 +2059,11 @@ fn main() {
                 }
             }
             Some(Confirm::Quit) => {
+                if a.can_quit(&ui) {
+                    let _ = slint::quit_event_loop();
+                }
+            }
+            Some(Confirm::QuitUnsaved) => {
                 let _ = slint::quit_event_loop();
             }
             Some(Confirm::Info) | None => {}
@@ -2028,7 +2239,7 @@ fn main() {
         let app = app.clone();
         move || {
             if let Ok(mut a) = app.try_borrow_mut() {
-                a.autosave();
+                a.autosave(Settings::save);
             }
         }
     });
@@ -2037,19 +2248,24 @@ fn main() {
     ui.window().on_close_requested({
         let (weak, app) = (ui.as_weak(), app.clone());
         move || {
-            if let (Some(ui), Ok(mut a)) = (weak.upgrade(), app.try_borrow_mut())
-                && !fixture_run
-                && {
-                    commit_typing(&mut a, &ui);
-                    a.tabs.iter().any(|t| t.running || t.pending() > 0 || t.in_transaction)
-                }
-            {
+            if fixture_run {
+                return slint::CloseRequestResponse::HideWindow;
+            }
+            let (Some(ui), Ok(mut a)) = (weak.upgrade(), app.try_borrow_mut()) else {
+                return slint::CloseRequestResponse::KeepWindowShown;
+            };
+            commit_typing(&mut a, &ui);
+            if a.tabs.iter().any(|t| t.running || t.pending() > 0 || t.in_transaction) {
                 let tr = ui.global::<Tr>();
                 let (title, body, label) = (tr.invoke_quit_title(), tr.invoke_quit_body(), tr.invoke_quit_label());
                 ask(&mut a, &ui, Confirm::Quit, title, body, label);
                 return slint::CloseRequestResponse::KeepWindowShown;
             }
-            slint::CloseRequestResponse::HideWindow
+            if a.can_quit(&ui) {
+                slint::CloseRequestResponse::HideWindow
+            } else {
+                slint::CloseRequestResponse::KeepWindowShown
+            }
         }
     });
 
@@ -2113,20 +2329,10 @@ fn main() {
     ui.show().unwrap();
     instance::activate_when_mapped(&ui);
     slint::run_event_loop().unwrap();
-    // Normal exit only. A fixture run closed by hand must not overwrite the real file either.
-    if fixture_run {
-        return;
+    // Once the window closes, finish queued keyring writes so a final password removal reaches the keyring.
+    if let Some(writer) = app.borrow_mut().secret_writes.take() {
+        writer.finish();
     }
-    let mut a = app.borrow_mut();
-    // A maximized window's size is the screen's: keep the last normal size instead.
-    a.settings.maximized = ui.window().is_maximized();
-    if let Some((w, h, x, y)) = instance::normal_geometry(ui.window()) {
-        let s = &mut a.settings;
-        (s.width, s.height, s.x, s.y) = (w, h, Some(x), Some(y));
-    }
-    a.settings.theme = theme_name(ui.get_color_scheme_index()).into();
-    a.settings.sidebar_width = ui.get_sidebar_width();
-    a.save_settings();
 }
 
 /// `settings.language` for each entry of the Language selector: system, English, Português.
@@ -2349,11 +2555,11 @@ mod tests {
             ..Default::default()
         };
         let mut app = App::new(settings, Default::default(), true);
-        assert!(!app.autosave(), "nothing changed");
+        assert!(!app.autosave(Settings::save), "nothing changed");
         app.tabs[0].editor.insert("SELECT 1");
-        assert!(app.autosave());
+        assert!(app.autosave(Settings::save));
         assert_eq!(app.settings.tabs[0].text, "SELECT 1");
-        assert!(!app.autosave());
+        assert!(!app.autosave(Settings::save));
 
         let old = conn("a");
         let renamed = ConnConfig {
@@ -2378,6 +2584,59 @@ mod tests {
         let app = App::new(settings, Default::default(), false);
         assert_eq!(app.tabs[0].editor.buf.text(), "SELECT 1");
         assert_eq!(app.tabs[0].conn, None);
+    }
+
+    #[test]
+    fn autosave_retries_unchanged_tabs_after_a_write_failure() {
+        let ui = window();
+        let mut app = App::new(Settings::default(), ui.as_weak(), false);
+        app.add_tab(None, String::new(), "SELECT 1", None);
+        assert!(!app.autosave(|_| Err(std::io::Error::other("disk full"))));
+        assert!(ui.get_settings_save_error().contains("disk full"));
+        assert!(app.autosave(|settings| {
+            assert_eq!(settings.tabs[0].text, "SELECT 1");
+            Ok(())
+        }));
+        assert!(ui.get_settings_save_error().is_empty());
+        assert!(!app.autosave(|_| panic!("already saved")));
+    }
+
+    #[test]
+    fn saves_remain_blocked_if_the_original_settings_could_not_be_backed_up() {
+        let ui = window();
+        let mut app = App::new(Settings::default(), ui.as_weak(), false);
+        app.settings_load_error = Some("backup failed".into());
+        assert!(!app.persist_settings(|_| panic!("must preserve the original settings")));
+        assert!(ui.get_settings_save_error().contains("backup failed"));
+    }
+
+    #[test]
+    fn an_old_file_picker_cannot_change_a_new_connection_dialog() {
+        let ui = window();
+        let mut app = App::new(Settings::default(), ui.as_weak(), true);
+        open_connection_dialog(&mut app, &ui, None);
+        let old = app.file_pick;
+        open_connection_dialog(&mut app, &ui, None);
+        ui.set_c_kind(2);
+        handle_event(
+            &mut app,
+            &ui,
+            Event::PickedFile {
+                request: old,
+                path: "/tmp/old.sqlite".into(),
+            },
+        );
+        assert!(ui.get_c_path().is_empty());
+        let request = app.file_pick;
+        handle_event(
+            &mut app,
+            &ui,
+            Event::PickedFile {
+                request,
+                path: "/tmp/current.sqlite".into(),
+            },
+        );
+        assert_eq!(ui.get_c_path().as_str(), "/tmp/current.sqlite");
     }
 
     #[test]
@@ -2474,6 +2733,7 @@ mod tests {
             rows: vec![],
             truncated: false,
             binary: vec![],
+            repr: vec![],
         };
         app.tabs[0].shown = Shown::Rows(Rc::new(GridModel::new(RowsData::new(set, None, Kind::Sqlite))));
         assert!(app.editable_grid().is_some());
@@ -2494,6 +2754,7 @@ mod tests {
             rows: vec![vec![Some("1".into()), Some("Ana".into())]],
             truncated: false,
             binary: vec![false; 2],
+            repr: vec![],
         };
         app.tabs[0].shown = Shown::Rows(Rc::new(GridModel::new(RowsData::new(set, None, Kind::Sqlite))));
         app.typing = Some((app.tabs[0].id, 0, 1, "Anna".into()));
@@ -2694,7 +2955,136 @@ mod tests {
         );
         assert!(ui.get_c_test_message().is_empty());
         let run = app.test_run;
+        app.tested_form = Some(connections::TestForm::from_ui(&ui));
         handle_event(&mut app, &ui, Event::Tested { run, result: Ok(()) });
         assert!(!ui.get_c_test_message().is_empty());
+    }
+
+    #[test]
+    fn editing_test_fields_invalidates_pending_and_successful_tests() {
+        let ui = window();
+        let mut app = waiting_app(&ui);
+        open_connection_dialog(&mut app, &ui, None);
+        app.tested_form = Some(connections::TestForm::from_ui(&ui));
+        let run = app.test_run;
+        ui.set_c_host("other.test".into());
+        handle_event(&mut app, &ui, Event::Tested { run, result: Ok(()) });
+        assert!(ui.get_c_test_message().is_empty());
+        assert!(!ui.get_c_test_ok());
+
+        app.tested_form = Some(connections::TestForm::from_ui(&ui));
+        let run = app.test_run;
+        handle_event(&mut app, &ui, Event::Tested { run, result: Ok(()) });
+        assert!(ui.get_c_test_ok());
+        ui.set_c_user("other-user".into());
+        connections::invalidate_connection_test(&mut app, &ui);
+        assert!(!ui.get_c_test_ok());
+        assert!(ui.get_c_test_message().is_empty());
+    }
+
+    #[test]
+    fn a_changed_server_requires_a_new_credential_for_test_and_save() {
+        let ui = window();
+        let mut app = App::new(
+            Settings {
+                connections: vec![ConnConfig {
+                    id: "server".into(),
+                    kind: Kind::MySql,
+                    host: "old.test".into(),
+                    user: "dbuser".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ui.as_weak(),
+            true,
+        );
+        app.typed_passwords.insert("server".into(), "old password".into());
+        open_connection_dialog(&mut app, &ui, Some(0));
+        ui.set_c_host("other.test".into());
+        let run = app.test_run;
+        connect_test(&mut app, &ui);
+        assert_eq!(app.test_run, run);
+        assert!(!ui.get_c_test_message().is_empty());
+        connect_save(&mut app, &ui);
+        assert_eq!(app.settings.connections[0].host, "old.test");
+        assert!(ui.get_connect_open());
+        assert!(app.pending_secrets.is_empty());
+    }
+
+    #[test]
+    fn converting_to_sqlite_defers_password_removal_and_invalidates_old_replies() {
+        let ui = window();
+        let mut app = App::new(
+            Settings {
+                connections: vec![ConnConfig {
+                    id: "server".into(),
+                    kind: Kind::MySql,
+                    host: "old.test".into(),
+                    database: "old_db".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ui.as_weak(),
+            false,
+        );
+        app.settings_load_error = Some("unable to save".into());
+        let tab = app.tab();
+        tab.running = true;
+        let (id, run) = (tab.id, tab.run);
+        open_connection_dialog(&mut app, &ui, Some(0));
+        ui.set_c_kind(2);
+        ui.set_c_path(":memory:".into());
+        connect_save(&mut app, &ui);
+        let cfg = &app.settings.connections[0];
+        assert_eq!(cfg.kind, Kind::Sqlite);
+        assert_ne!(cfg.id, "server");
+        assert!(matches!(app.pending_secrets.as_slice(), [connections::SecretWrite::Delete(old)] if old == "server"));
+        assert!(app.secret_writes.is_none());
+        assert!(!app.tab().running);
+        assert!(matches!(app.tab().shown, Shown::Nothing));
+        handle_event(
+            &mut app,
+            &ui,
+            Event::Ran {
+                tab: id,
+                run,
+                result: Err("old reply".to_owned().into()),
+                in_transaction: false,
+                database: Some("wrong_db".into()),
+            },
+        );
+        handle_event(
+            &mut app,
+            &ui,
+            Event::Applied {
+                tab: id,
+                run,
+                result: Err("old Apply".into()),
+            },
+        );
+        assert!(app.tab().db.is_empty());
+        assert!(matches!(app.tab().shown, Shown::Nothing));
+        assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn closed_history_limits_count_and_text_and_drops_deleted_connections() {
+        let ui = window();
+        let mut app = waiting_app(&ui);
+        let mut tab = app.tabs.remove(0);
+        for n in 0..=CLOSED_TAB_LIMIT {
+            tab.editor.load(&format!("SELECT {n}"));
+            app.remember_closed("a".into(), &tab);
+        }
+        assert_eq!(app.closed.len(), CLOSED_TAB_LIMIT);
+        assert_eq!(app.closed[0].text, "SELECT 1");
+        app.closed[0].text = "x".repeat(CLOSED_TEXT_LIMIT - 1);
+        app.remember_closed("a".into(), &tab);
+        assert!(app.closed.iter().map(|t| t.text.len()).sum::<usize>() <= CLOSED_TEXT_LIMIT);
+        assert_eq!(app.closed[0].text, "SELECT 2");
+        app.forget_connection("a");
+        assert!(app.closed.is_empty());
     }
 }

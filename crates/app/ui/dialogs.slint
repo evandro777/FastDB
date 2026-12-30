@@ -412,6 +412,7 @@ export component ClosedTabsDialog inherits Dialog {
 // What Apply is about to run, written out, before it runs. `deletes` turns the button red.
 export component ApplyDialog inherits Dialog {
     in property <string> sql;
+    in property <bool> ready;
     in property <int> count;
     in property <string> target;
     in property <int> deletes;
@@ -443,7 +444,7 @@ export component ApplyDialog inherits Dialog {
         preferred-height: clamp(24px + root.count * 24px, 80px, 220px);
         capture-key-pressed(event) => {
             if event.modifiers.control && event.text == Key.Return {
-                root.confirm();
+                if root.ready { root.confirm(); }
                 return accept;
             }
             return reject;
@@ -463,7 +464,7 @@ export component ApplyDialog inherits Dialog {
         spacing: 8px;
         alignment: end;
         Button { text: @tr("Cancel"); clicked => { root.dismiss(); } }
-        if root.deletes > 0: DangerButton { text: @tr("Apply and delete rows"); clicked => { root.confirm(); } }
-        if root.deletes == 0: Button { text: @tr("Apply"); primary: true; clicked => { root.confirm(); } }
+        if root.deletes > 0: DangerButton { text: @tr("Apply and delete rows"); enabled: root.ready; clicked => { root.confirm(); } }
+        if root.deletes == 0: Button { text: @tr("Apply"); primary: true; enabled: root.ready; clicked => { root.confirm(); } }
     }
 }

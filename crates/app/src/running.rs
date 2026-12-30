@@ -269,6 +269,9 @@ pub(super) fn ran(
     in_transaction: bool,
     database: Option<String>,
 ) {
+    if !app.tabs.iter().any(|tab| tab.id == tab_id && tab.run == run_no) {
+        return;
+    }
     let tr = ui.global::<Tr>();
     let Some(kind) = app
         .tabs
@@ -296,9 +299,6 @@ pub(super) fn ran(
     let status =
         |ui: &Main, out: &worker::RunOutput| (tr.invoke_statements(out.statements as i32), took(ui, out.elapsed));
     let Some(tab) = app.tab_by_id(tab_id) else { return };
-    if tab.run != run_no {
-        return;
-    }
     tab.running = false;
     tab.result_job = tab.last.clone();
     tab.result_statement = None;

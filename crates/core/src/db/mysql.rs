@@ -2,6 +2,7 @@
 use mysql::consts::CapabilityFlags;
 use mysql::prelude::Queryable;
 use mysql::{Conn, Opts, OptsBuilder, Value};
+use std::io::Read;
 
 use super::{Cell, Column, ConnConfig, Driver, Kind, Outcome, Result, RowSet};
 
@@ -173,15 +174,63 @@ impl Driver for MySql {
     }
 
     fn transactional(&mut self, db: &str, table: &str) -> bool {
-        // A view has no engine and gives no row.
+        // A temporary table can shadow the permanent table in information_schema.
+        let table_name = format!("{}.{}", Kind::MySql.quote(db), Kind::MySql.quote(table));
+        let definition: std::result::Result<Option<mysql::Row>, _> =
+            self.conn.query_first(format!("SHOW CREATE TABLE {table_name}"));
+        if !matches!(definition, Ok(Some(row)) if row.get::<String, _>(1).is_some_and(|sql| sql.starts_with("CREATE TABLE ")))
+        {
+            return false;
+        }
         let answer: std::result::Result<Option<String>, _> = self.conn.exec_first(
             "SELECT e.TRANSACTIONS FROM information_schema.TABLES t \
              JOIN information_schema.ENGINES e ON e.ENGINE = t.ENGINE \
-             WHERE t.TABLE_SCHEMA = ? AND t.TABLE_NAME = ?",
-            (db, table),
+             WHERE t.TABLE_SCHEMA = ? AND t.TABLE_NAME = ? AND
+               (@@lower_case_table_names <> 0 OR (BINARY t.TABLE_SCHEMA = BINARY ? AND BINARY t.TABLE_NAME = BINARY ?))",
+            (db, table, db, table),
         );
-        // A check that failed is not a yes: the table is then read-only.
-        matches!(answer, Ok(a) if a.as_deref() != Some("NO"))
+        matches!(answer, Ok(Some(a)) if a == "YES")
+    }
+
+    fn check_edit_target(&mut self, db: &str, table: &str) -> Result<()> {
+        let table_name = format!("{}.{}", Kind::MySql.quote(db), Kind::MySql.quote(table));
+        // Opening the table inside BEGIN holds its metadata lock until COMMIT or ROLLBACK.
+        self.conn
+            .query_drop(format!("SELECT 1 FROM {table_name} LIMIT 0"))
+            .map_err(|_| super::EDIT_TARGET_CHANGED.to_owned())?;
+        self.transactional(db, table)
+            .then_some(())
+            .ok_or_else(|| super::EDIT_TARGET_CHANGED.into())
+    }
+
+    fn commit_edits(&mut self) -> Result<()> {
+        self.note("COMMIT");
+        self.conn.query_drop("COMMIT").map_err(|e| {
+            if e.is_connectivity_error() {
+                super::APPLY_UNKNOWN.into()
+            } else {
+                es(e)
+            }
+        })
+    }
+
+    fn rollback_edits(&mut self) -> Result<()> {
+        self.execute_bound("ROLLBACK", &[])
+            .map_err(|_| super::APPLY_UNKNOWN.to_owned())?;
+        if self.conn.warnings() != 0 {
+            let warnings: Vec<(String, u32, String)> = self
+                .conn
+                .query("SHOW WARNINGS")
+                .map_err(|_| super::APPLY_UNKNOWN.to_owned())?;
+            // A trigger can write to a nontransactional table even when the edit target supports rollback.
+            if warnings.iter().any(|(_, code, _)| matches!(code, 1196 | 1751 | 1752)) {
+                return Err(super::APPLY_PARTIAL_ROLLBACK.into());
+            }
+            if warnings.is_empty() {
+                return Err(super::APPLY_UNKNOWN.into());
+            }
+        }
+        Ok(())
     }
 
     fn use_db(&mut self, db: &str) -> Result<()> {
@@ -194,8 +243,16 @@ impl Driver for MySql {
         // Outside a transaction a savepoint is forgotten at once, so releasing it fails. Works on both servers and
         // needs no privilege.
         if std::mem::take(&mut self.tx_stale) {
-            self.in_tx = self.conn.query_drop("SAVEPOINT fastdb_probe").is_ok()
-                && self.conn.query_drop("RELEASE SAVEPOINT fastdb_probe").is_ok();
+            // The client does not expose the transaction status flag. Use a fresh identifier for
+            // each probe so it cannot replace a savepoint from the user's script.
+            let mut id = [0; 16];
+            self.in_tx = std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut id))
+                .map_or(true, |()| {
+                    let name = Kind::MySql.quote(&super::hex(&id));
+                    self.conn.query_drop(format!("SAVEPOINT {name}")).is_ok()
+                        && self.conn.query_drop(format!("RELEASE SAVEPOINT {name}")).is_ok()
+                });
         }
         self.in_tx
     }
@@ -227,10 +284,11 @@ impl Driver for MySql {
             Outcome::Affected(n)
         } else {
             let mut rows = Vec::new();
+            let mut repr = Vec::new();
             let mut binary = vec![false; columns.len()];
             let mut bytes = 0;
             for row in set {
-                if rows.len() == max_rows || bytes >= super::MAX_BYTES {
+                if rows.len() == max_rows {
                     truncated = true;
                     if let Some(kill) = &kill {
                         kill();
@@ -238,18 +296,37 @@ impl Driver for MySql {
                     break;
                 }
                 let values = row.map_err(es)?.unwrap();
-                for (i, v) in values.iter().enumerate() {
-                    binary[i] |= matches!(v, Value::Bytes(b) if std::str::from_utf8(b).is_err());
+                let (row, storage): (Vec<_>, Vec<_>) = values
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let bytes = matches!(&v, Value::Bytes(b) if std::str::from_utf8(b).is_err());
+                        binary[i] |= bytes;
+                        let repr = if bytes {
+                            super::CellRepr::ServerBytes
+                        } else {
+                            super::CellRepr::Text
+                        };
+                        (text(v), repr)
+                    })
+                    .unzip();
+                bytes += super::result_row_bytes(&row);
+                if bytes > super::MAX_BYTES {
+                    truncated = true;
+                    if let Some(kill) = &kill {
+                        kill();
+                    }
+                    break;
                 }
-                let row: Vec<Cell> = values.into_iter().map(text).collect();
-                bytes += row.iter().flatten().map(String::len).sum::<usize>();
                 rows.push(row);
+                repr.push(storage);
             }
             Outcome::Rows(RowSet {
                 columns,
                 rows,
                 truncated,
                 binary,
+                repr,
             })
         };
         if !truncated {

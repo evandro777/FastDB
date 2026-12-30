@@ -2,14 +2,17 @@
 //! that builds a row only when the grid asks for it (a ListView asks for the ones in view), so 10 000 rows cost
 //! nothing until they are scrolled to.
 use std::{
-    cell::{Cell as Cell32, RefCell},
+    cell::{Cell as Cell32, RefCell, RefMut},
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
-    sync::atomic::{AtomicI32, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicI32, Ordering},
+    },
 };
 
 use fastdb_core::db::{
-    Cell, Kind, RowSet,
+    Cell, CellRepr, Kind, RowSet,
     edits::{RowEdit, TableRef},
 };
 use slint::{Model, ModelNotify, ModelRc, ModelTracker, SharedString, VecModel};
@@ -24,7 +27,8 @@ pub const GUTTER: f32 = 48.0;
 
 pub struct RowsData {
     pub columns: Vec<String>,
-    pub rows: Vec<Vec<Cell>>,
+    pub rows: Arc<Vec<Vec<Cell>>>,
+    repr: Arc<Vec<Vec<CellRepr>>>,
     /// Set when this is a table that can be edited (it has a primary key).
     pub table: Option<TableRef>,
     /// The engine, to quote names in the Apply preview.
@@ -66,7 +70,8 @@ impl RowsData {
         }
         Self {
             columns: set.columns,
-            rows: set.rows,
+            rows: Arc::new(set.rows),
+            repr: Arc::new(set.repr),
             truncated: set.truncated,
             table,
             kind,
@@ -109,7 +114,7 @@ fn column_width(chars: usize) -> f32 {
 }
 
 /// What the person changed and has not applied. Nothing reaches the database until Apply.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Edits {
     /// row -> column -> new value, for rows that came from the server.
     changes: BTreeMap<usize, BTreeMap<usize, Cell>>,
@@ -128,7 +133,7 @@ pub struct GridModel {
     /// Tells one result from another: the window closes a cell editor opened under a different number.
     serial: Cell32<i32>,
     pub data: RowsData,
-    edits: RefCell<Edits>,
+    edits: RefCell<Arc<Edits>>,
     notify: ModelNotify,
 }
 
@@ -189,6 +194,29 @@ impl GridModel {
         }
     }
 
+    pub fn csv_snapshot(&self) -> impl FnOnce(&std::path::Path) -> std::io::Result<()> + Send + use<> {
+        let rows = self.data.rows.clone();
+        let columns = self.data.columns.clone();
+        let edits = self.edits.borrow().clone();
+        move |path| {
+            let existing = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| (!edits.deleted.contains(&i)).then_some((row, edits.changes.get(&i))));
+            let added = edits.inserted.iter().map(|(row, _)| (row, None));
+            let rows = existing.chain(added).map(|(row, changes)| {
+                row.iter()
+                    .enumerate()
+                    .map(move |(j, value)| changes.and_then(|c| c.get(&j)).unwrap_or(value).as_deref())
+            });
+            fastdb_core::csv::save_rows(path, &columns, rows)
+        }
+    }
+
+    fn change_edits(&self) -> RefMut<'_, Edits> {
+        RefMut::map(self.edits.borrow_mut(), Arc::make_mut)
+    }
+
     pub fn uses_default(&self, row: usize, col: usize) -> bool {
         row.checked_sub(self.data.rows.len())
             .and_then(|i| {
@@ -207,7 +235,7 @@ impl GridModel {
             return;
         }
         {
-            let mut e = self.edits.borrow_mut();
+            let mut e = self.change_edits();
             if row >= n {
                 if let Some((values, set)) = e.inserted.get_mut(row - n)
                     && let Some(cell) = values.get_mut(col)
@@ -234,7 +262,7 @@ impl GridModel {
 
     pub fn add_row(&self) -> usize {
         let at = self.data.rows.len() + {
-            let mut e = self.edits.borrow_mut();
+            let mut e = self.change_edits();
             e.inserted.push((vec![None; self.data.columns.len()], BTreeSet::new()));
             e.inserted.len() - 1
         };
@@ -247,25 +275,25 @@ impl GridModel {
         let n = self.data.rows.len();
         if row >= n {
             let gone = {
-                let mut e = self.edits.borrow_mut();
+                let mut e = self.change_edits();
                 (row - n < e.inserted.len()).then(|| e.inserted.remove(row - n))
             };
             if gone.is_some() {
                 self.notify.row_removed(row, 1);
             }
         } else {
-            self.edits.borrow_mut().deleted.insert(row);
+            self.change_edits().deleted.insert(row);
             self.notify.row_changed(row);
         }
     }
 
     pub fn discard(&self) {
-        *self.edits.borrow_mut() = Edits::default();
+        *self.edits.borrow_mut() = Arc::default();
         self.notify.reset();
     }
 
     pub fn restore_row(&self, row: usize) {
-        let removed = self.edits.borrow_mut().deleted.remove(&row);
+        let removed = self.change_edits().deleted.remove(&row);
         if removed {
             self.notify.row_changed(row);
         }
@@ -279,7 +307,7 @@ impl GridModel {
             return;
         }
         {
-            let mut edits = self.edits.borrow_mut();
+            let mut edits = self.change_edits();
             let Some((values, filled)) = edits.inserted.get_mut(row - self.data.rows.len()) else {
                 return;
             };
@@ -291,25 +319,38 @@ impl GridModel {
         self.notify.row_changed(row);
     }
 
-    pub fn is_deleted(&self, row: usize) -> bool {
-        self.edits.borrow().deleted.contains(&row)
-    }
-
     /// The edits in the form the statement builder takes. Deletes come first, so a new or changed row may take the key
     /// of a deleted one.
+    pub fn edit_snapshot(&self) -> impl FnOnce() -> Vec<RowEdit> + Send + use<> {
+        let rows = self.data.rows.clone();
+        let storage = self.data.repr.clone();
+        let edits = self.edits.borrow().clone();
+        move || edits.edit_list(&rows, &storage)
+    }
+
+    #[cfg(test)]
     pub fn edit_list(&self) -> Vec<RowEdit> {
-        let e = self.edits.borrow();
+        self.edit_snapshot()()
+    }
+}
+
+impl Edits {
+    fn edit_list(&self, rows: &[Vec<Cell>], storage: &[Vec<CellRepr>]) -> Vec<RowEdit> {
+        let e = self;
+        let repr = |row| storage.get(row).cloned().unwrap_or_default();
         let mut out: Vec<RowEdit> = e
             .deleted
             .iter()
             .map(|&r| RowEdit::Delete {
-                orig: self.data.rows[r].clone(),
+                orig: rows[r].clone(),
+                repr: repr(r),
             })
             .collect();
         for (&row, cols) in &e.changes {
             if !e.deleted.contains(&row) {
                 out.push(RowEdit::Update {
-                    orig: self.data.rows[row].clone(),
+                    orig: rows[row].clone(),
+                    repr: repr(row),
                     changes: cols.iter().map(|(&c, v)| (c, v.clone())).collect(),
                 });
             }
@@ -321,7 +362,9 @@ impl GridModel {
         );
         out
     }
+}
 
+impl GridModel {
     fn marker_and_changes(&self, row: usize) -> (i32, Vec<usize>) {
         let e = self.edits.borrow();
         if row >= self.data.rows.len() {
@@ -392,17 +435,20 @@ mod tests {
             ],
             truncated: false,
             binary: vec![false; 3],
+            repr: vec![],
         };
         let table = TableRef {
             db: "main".into(),
             table: "t".into(),
             columns: vec!["id".into(), "name".into(), "data".into()],
             pk: if pk { vec![0] } else { vec![] },
+            original_columns: vec![0, 1, 2],
             // The last column is binary, to check that it cannot be edited.
             locked: vec![false, false, true],
             key_hidden: false,
             no_transaction: false,
             untyped_key: false,
+            unsafe_key: false,
         };
         GridModel::new(RowsData::new(set, Some(table), Kind::Sqlite))
     }
@@ -539,5 +585,24 @@ mod tests {
     fn only_a_table_with_a_key_is_editable() {
         assert!(model(true).editable());
         assert!(!model(false).editable());
+    }
+
+    #[test]
+    fn csv_uses_the_edits_at_export_time() {
+        let m = model(true);
+        m.set_cell(0, 1, Some("Before".into()));
+        m.delete_row(1);
+        let row = m.add_row();
+        m.set_cell(row, 1, Some("Added".into()));
+        let save = m.csv_snapshot();
+        m.discard();
+        m.set_cell(0, 1, Some("After".into()));
+        let path = std::env::temp_dir().join(format!("fastdb-export-snapshot-{}.csv", std::process::id()));
+        save(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "id,name,data\r\n1,Before,<4 bytes>\r\n,Added,\r\n"
+        );
+        std::fs::remove_file(path).unwrap();
     }
 }

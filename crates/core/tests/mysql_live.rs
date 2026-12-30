@@ -89,10 +89,17 @@ fn transactions_use_and_cut_results() {
     let stmt = [db::Stmt {
         sql: "SELECT 1".into(),
         params: vec![],
+        real_params: vec![],
         one_row: false,
     }];
     let go = AtomicBool::new(false);
-    assert_eq!(d.apply(&stmt, &go), Err(db::IN_TRANSACTION.to_string()));
+    assert_eq!(
+        d.apply(&stmt, &go, ("fastdb_live_tx", "t")),
+        Err(db::IN_TRANSACTION.to_string())
+    );
+    d.execute("SAVEPOINT fastdb_probe", 1).unwrap();
+    assert!(d.in_transaction());
+    d.execute("ROLLBACK TO SAVEPOINT fastdb_probe", 1).unwrap();
     d.execute("ROLLBACK", 1).unwrap();
     assert!(!d.in_transaction());
     // What a dump hides in a comment is still seen, and so is the end of a transaction by a statement that is not DDL.
@@ -142,7 +149,7 @@ fn transactions_use_and_cut_results() {
     let Outcome::Rows(r) = d.execute(wide, 100).unwrap() else {
         panic!("expected rows")
     };
-    assert!(r.truncated && r.rows.len() == 10, "{}", r.rows.len());
+    assert!(r.truncated && r.rows.len() == 9, "{}", r.rows.len());
     assert_eq!(rows(&mut *d, "SELECT 42"), [[s("42")]]);
     // A short result cut after the server already finished: the late KILL must not hit the next statement.
     for _ in 0..50 {
@@ -204,10 +211,12 @@ fn a_real_server_end_to_end() {
         table: "person".into(),
         columns: cols.iter().map(|c| c.name.clone()).collect(),
         pk: vec![0],
+        original_columns: (0..cols.len()).collect(),
         locked: vec![false, false, false, false, true],
         key_hidden: false,
         no_transaction: false,
         untyped_key: false,
+        unsafe_key: false,
     };
     // MyISAM ignores a rollback, so the window keeps such a table read-only.
     d.execute("CREATE TABLE old_style (id INT PRIMARY KEY) ENGINE=MyISAM", 1)
@@ -215,23 +224,45 @@ fn a_real_server_end_to_end() {
     assert!(!d.transactional("fastdb_live_test", "old_style"));
     assert!(d.transactional("fastdb_live_test", "person"));
     d.execute("DROP TABLE old_style", 1).unwrap();
-    let orig = |i: usize| {
-        rows(
-            &mut *db::connect(&cfg, &pw).unwrap(),
-            "SELECT id, name, note, made, raw FROM fastdb_live_test.person ORDER BY id",
-        )[i]
-            .clone()
+    let db::Outcome::Rows(orig) = d
+        .execute("SELECT id, name, note, made, raw FROM person ORDER BY id", 10)
+        .unwrap()
+    else {
+        panic!("expected rows")
     };
     let list = [
         edits::RowEdit::Update {
-            orig: orig(0),
+            orig: orig.rows[0].clone(),
+            repr: orig.repr[0].clone(),
             changes: vec![(1, s("Anna")), (2, s("ünïcode ✓"))],
         },
-        edits::RowEdit::Delete { orig: orig(1) },
+        edits::RowEdit::Delete {
+            orig: orig.rows[1].clone(),
+            repr: orig.repr[1].clone(),
+        },
         edits::RowEdit::Insert(vec![(1, s("Dee"))]),
     ];
     let stmts = edits::build(Kind::MariaDb, &t, &list).unwrap();
-    assert_eq!(d.apply(&stmts, &AtomicBool::new(false)).unwrap(), 3);
+    let mut other = db::connect(&cfg, &pw).unwrap();
+    other
+        .execute("UPDATE fastdb_live_test.person SET name = 'ANA' WHERE id = 1", 1)
+        .unwrap();
+    assert_eq!(
+        d.apply(&stmts, &AtomicBool::new(false), ("fastdb_live_test", "person")),
+        Err(NOT_FOUND.into())
+    );
+    assert_eq!(
+        rows(&mut *d, "SELECT id, name FROM person ORDER BY id"),
+        [vec![s("1"), s("ANA")], vec![s("2"), s("Bo")], vec![s("3"), s("Cy")]]
+    );
+    other
+        .execute("UPDATE fastdb_live_test.person SET name = 'Ana' WHERE id = 1", 1)
+        .unwrap();
+    assert_eq!(
+        d.apply(&stmts, &AtomicBool::new(false), ("fastdb_live_test", "person"))
+            .unwrap(),
+        3
+    );
     let after = rows(&mut *d, "SELECT id, name, note FROM person ORDER BY id");
     // Row 1 updated (with non-ASCII text), row 2 deleted, row 3 untouched, and the new row 4 took its defaults.
     assert_eq!(after.len(), 3);
@@ -264,21 +295,95 @@ fn apply_refuses_a_missing_row_and_keeps_nothing() {
         db::Stmt {
             sql: "UPDATE t SET v = ? WHERE id = ?".into(),
             params: vec![s("x"), s("1")],
+            real_params: vec![],
             one_row: true,
         },
         db::Stmt {
             sql: "DELETE FROM t WHERE id = ?".into(),
             params: vec![s("99")],
+            real_params: vec![],
             one_row: true,
         },
     ];
-    assert_eq!(d.apply(&stmts, &AtomicBool::new(false)), Err(NOT_FOUND.to_string()));
+    assert_eq!(
+        d.apply(&stmts, &AtomicBool::new(false), ("fastdb_live_test2", "t")),
+        Err(NOT_FOUND.to_string())
+    );
     assert_eq!(
         rows(&mut *d, "SELECT v FROM t"),
         [[s("a")]],
         "the first statement was rolled back"
     );
     d.execute("DROP DATABASE fastdb_live_test2", 1).unwrap();
+}
+
+#[test]
+#[ignore]
+fn apply_pins_the_target_and_refuses_engine_changes_or_temporary_tables() {
+    let (cfg, pw) = config();
+    let mut d = db::connect(&cfg, &pw).unwrap();
+    let mut other = db::connect(&cfg, &pw).unwrap();
+    let schema = "fastdb_live_test_target";
+    d.execute("DROP DATABASE IF EXISTS fastdb_live_test_target", 1).unwrap();
+    d.execute("CREATE DATABASE fastdb_live_test_target", 1).unwrap();
+    d.use_db(schema).unwrap();
+    other.use_db(schema).unwrap();
+    d.execute("CREATE TABLE t (id INT PRIMARY KEY) ENGINE=InnoDB", 1)
+        .unwrap();
+    assert!(d.transactional(schema, "t"));
+    other.execute("SET SESSION lock_wait_timeout = 1", 1).unwrap();
+    d.execute_bound("BEGIN", &[]).unwrap();
+    d.check_edit_target(schema, "t").unwrap();
+    assert!(
+        other.execute("ALTER TABLE t ENGINE=MyISAM", 1).is_err(),
+        "DDL must wait on the open edit transaction"
+    );
+    d.execute_bound("ROLLBACK", &[]).unwrap();
+    other.execute("ALTER TABLE t ENGINE=MyISAM", 1).unwrap();
+    let stmts = [db::Stmt {
+        sql: "INSERT INTO t VALUES (1)".into(),
+        params: vec![],
+        real_params: vec![],
+        one_row: true,
+    }];
+    let stop = AtomicBool::new(false);
+    assert_eq!(
+        d.apply(&stmts, &stop, (schema, "t")),
+        Err(db::EDIT_TARGET_CHANGED.into())
+    );
+    assert!(rows(&mut *other, "SELECT id FROM t").is_empty());
+    other.execute("ALTER TABLE t ENGINE=InnoDB", 1).unwrap();
+    d.execute("CREATE TEMPORARY TABLE t (id INT PRIMARY KEY) ENGINE=InnoDB", 1)
+        .unwrap();
+    assert!(!d.transactional(schema, "t"));
+    assert_eq!(
+        d.apply(&stmts, &stop, (schema, "t")),
+        Err(db::EDIT_TARGET_CHANGED.into())
+    );
+    assert!(rows(&mut *d, "SELECT id FROM t").is_empty());
+    d.execute("DROP TEMPORARY TABLE t", 1).unwrap();
+    assert_eq!(d.apply(&stmts, &stop, (schema, "t")), Ok(1));
+    d.execute("CREATE TABLE audit_log (id INT) ENGINE=MyISAM", 1).unwrap();
+    d.execute(
+        "CREATE TRIGGER t_audit AFTER INSERT ON t FOR EACH ROW INSERT INTO audit_log VALUES (NEW.id)",
+        1,
+    )
+    .unwrap();
+    let mut batch = stmts.to_vec();
+    batch.insert(
+        0,
+        db::Stmt {
+            sql: "INSERT INTO t VALUES (2)".into(),
+            ..stmts[0].clone()
+        },
+    );
+    assert_eq!(
+        d.apply(&batch, &stop, (schema, "t")),
+        Err(db::APPLY_PARTIAL_ROLLBACK.into())
+    );
+    assert_eq!(rows(&mut *other, "SELECT id FROM t"), [[s("1")]]);
+    assert_eq!(rows(&mut *other, "SELECT id FROM audit_log"), [[s("2")]]);
+    d.execute("DROP DATABASE fastdb_live_test_target", 1).unwrap();
 }
 
 /// Format SQL must either refuse a statement or leave what it does alone. CI runs this on every `sqlformat` bump.

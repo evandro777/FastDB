@@ -2,7 +2,7 @@
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 
-use super::{Cell, Column, Driver, Kind, Outcome, Result, RowSet};
+use super::{Cell, CellRepr, Column, Driver, Kind, Outcome, Result, RowSet, Stmt};
 
 fn es(e: rusqlite::Error) -> String {
     e.to_string()
@@ -23,13 +23,16 @@ pub fn connect(path: &str) -> Result<Box<dyn Driver>> {
     }))
 }
 
-fn cell(v: ValueRef) -> Cell {
+fn cell(v: ValueRef) -> (Cell, CellRepr) {
     match v {
-        ValueRef::Null => None,
-        ValueRef::Integer(i) => Some(i.to_string()),
-        ValueRef::Real(f) => Some(f.to_string()),
-        ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
-        ValueRef::Blob(b) => Some(super::hex(b)),
+        ValueRef::Null => (None, CellRepr::Text),
+        ValueRef::Integer(i) => (Some(i.to_string()), CellRepr::Integer),
+        ValueRef::Real(f) => (Some(f.to_string()), CellRepr::Real),
+        ValueRef::Text(t) => match std::str::from_utf8(t) {
+            Ok(s) => (Some(s.to_owned()), CellRepr::Text),
+            Err(_) => (Some(super::hex(t)), CellRepr::InvalidText),
+        },
+        ValueRef::Blob(b) => (Some(super::hex(b)), CellRepr::Blob),
     }
 }
 
@@ -46,7 +49,7 @@ impl Driver for Sqlite {
 
     fn tables(&mut self, db: &str) -> Result<Vec<String>> {
         let sql = format!(
-            "SELECT name FROM {}.sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            "SELECT name FROM {}.sqlite_master WHERE type IN ('table','view') AND name NOT GLOB 'sqlite_*' ORDER BY name",
             Kind::Sqlite.quote(db)
         );
         let mut stmt = self.conn.prepare(&sql).map_err(es)?;
@@ -88,35 +91,65 @@ impl Driver for Sqlite {
         let columns: Vec<String> = stmt.column_names().map(String::from).collect();
         let n = columns.len();
         let mut rows = Vec::new();
+        let mut repr = Vec::new();
         let mut truncated = false;
         let mut binary = vec![false; n];
         let mut bytes = 0;
         let mut q = stmt.query([]).map_err(es)?;
         while let Some(r) = q.next().map_err(es)? {
-            if rows.len() == max_rows || bytes >= super::MAX_BYTES {
+            if rows.len() == max_rows {
                 truncated = true;
                 break;
             }
             let row = (0..n).map(|i| {
-                let v = r.get_ref_unwrap(i);
-                binary[i] |= matches!(v, ValueRef::Blob(_));
-                cell(v)
+                let (value, repr) = cell(r.get_ref_unwrap(i));
+                binary[i] |= matches!(repr, CellRepr::Blob | CellRepr::InvalidText);
+                (value, repr)
             });
-            let row: Vec<Cell> = row.collect();
-            bytes += row.iter().flatten().map(String::len).sum::<usize>();
+            let (row, storage): (Vec<_>, Vec<_>) = row.unzip();
+            bytes += super::result_row_bytes(&row);
+            if bytes > super::MAX_BYTES {
+                truncated = true;
+                break;
+            }
             rows.push(row);
+            repr.push(storage);
         }
         Ok(Outcome::Rows(RowSet {
             columns,
             rows,
             truncated,
             binary,
+            repr,
         }))
     }
 
     fn execute_bound(&mut self, sql: &str, params: &[Cell]) -> Result<u64> {
         let n = self.conn.execute(sql, params_from_iter(params.iter())).map_err(es)?;
         Ok(n as u64)
+    }
+
+    fn execute_edit(&mut self, stmt: &Stmt) -> Result<u64> {
+        if stmt.real_params.is_empty() {
+            return self.execute_bound(&stmt.sql, &stmt.params);
+        }
+        use rusqlite::types::Value;
+        let params = stmt
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, value)| match value {
+                Some(value) if stmt.real_params.binary_search(&i).is_ok() => {
+                    value.parse::<f64>().map(Value::Real).map_err(|e| e.to_string())
+                }
+                Some(value) => Ok(Value::Text(value.clone())),
+                None => Ok(Value::Null),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.conn
+            .execute(&stmt.sql, params_from_iter(params))
+            .map(|n| n as u64)
+            .map_err(es)
     }
 
     fn in_transaction(&mut self) -> bool {
@@ -160,8 +193,10 @@ mod tests {
     #[test]
     fn lists_schema() {
         let mut d = open();
+        d.execute("CREATE TABLE sqliteX (id INTEGER PRIMARY KEY AUTOINCREMENT)", 1)
+            .unwrap();
         assert_eq!(d.databases().unwrap(), ["main"]);
-        assert_eq!(d.tables("main").unwrap(), ["person"]);
+        assert_eq!(d.tables("main").unwrap(), ["person", "sqliteX"]);
         let cols = d.columns("main", "person").unwrap();
         assert_eq!(
             cols.iter().map(|c| c.primary_key).collect::<Vec<_>>(),
@@ -189,7 +224,22 @@ mod tests {
         let Outcome::Rows(r) = d.execute(sql, 100).unwrap() else {
             panic!()
         };
-        assert_eq!((r.rows.len(), r.truncated), (10, true));
+        assert_eq!((r.rows.len(), r.truncated), (9, true));
+    }
+
+    #[test]
+    fn wide_null_rows_count_toward_the_memory_limit() {
+        let count = 1024;
+        let sql = format!(
+            "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i < 5000) SELECT {} FROM n",
+            vec!["NULL"; count].join(", ")
+        );
+        let Outcome::Rows(r) = open().execute(&sql, super::super::MAX_ROWS).unwrap() else {
+            panic!()
+        };
+        let bytes = super::super::result_row_bytes(&vec![None; count]);
+        assert!(r.truncated);
+        assert_eq!(r.rows.len(), super::super::MAX_BYTES / bytes);
     }
 
     #[test]
@@ -212,15 +262,19 @@ mod tests {
         let st = [Stmt {
             sql: "UPDATE t SET v = ? WHERE id = ?".into(),
             params: vec![Some("y".into()), Some("1".into())],
+            real_params: vec![],
             one_row: true,
         }];
         let go = AtomicBool::new(false);
-        assert!(a.apply(&st, &go).unwrap_err().contains("locked"));
+        assert!(a.apply(&st, &go, ("main", "t")).unwrap_err().contains("locked"));
         assert!(!a.in_transaction());
         b.execute("COMMIT", 1).unwrap();
-        assert_eq!(a.apply(&st, &go), Ok(1));
+        assert_eq!(a.apply(&st, &go, ("main", "t")), Ok(1));
         a.execute("BEGIN", 1).unwrap();
-        assert_eq!(a.apply(&st, &go), Err(crate::db::IN_TRANSACTION.to_string()));
+        assert_eq!(
+            a.apply(&st, &go, ("main", "t")),
+            Err(crate::db::IN_TRANSACTION.to_string())
+        );
         let _ = std::fs::remove_file(p);
     }
 
@@ -253,25 +307,33 @@ mod tests {
             table: "person".into(),
             columns: vec!["id".into(), "name".into(), "note".into()],
             pk: vec![0],
+            original_columns: vec![0, 1, 2],
             locked: vec![],
             key_hidden: false,
             no_transaction: false,
             untyped_key: false,
+            unsafe_key: false,
         };
         let edits = [
             RowEdit::Update {
                 orig: vec![Some("1".into()), Some("Ana".into()), None],
+                repr: vec![CellRepr::Integer, CellRepr::Text, CellRepr::Text],
                 changes: vec![(1, Some("Anna".into())), (2, None)],
             },
             RowEdit::Delete {
                 orig: vec![Some("2".into()), Some("Bo".into()), Some(String::new())],
+                repr: vec![CellRepr::Integer, CellRepr::Text, CellRepr::Text],
             },
             RowEdit::Insert(vec![(0, Some("3".into())), (1, Some("Cy".into()))]),
         ];
         let stmts = build(Kind::Sqlite, &t, &edits).unwrap();
-        assert_eq!(d.apply(&stmts, &AtomicBool::new(true)), Err(String::new()), "Stop");
+        assert_eq!(
+            d.apply(&stmts, &AtomicBool::new(true), ("main", "person")),
+            Err(String::new()),
+            "Stop"
+        );
         assert_eq!(rows(&mut *d, "SELECT x'00ff'"), [[Some("0x00FF".into())]]);
-        assert_eq!(d.apply(&stmts, &AtomicBool::new(false)).unwrap(), 3);
+        assert_eq!(d.apply(&stmts, &AtomicBool::new(false), ("main", "person")).unwrap(), 3);
         assert_eq!(
             rows(&mut *d, "SELECT id, name, note FROM person ORDER BY id"),
             [
@@ -284,15 +346,17 @@ mod tests {
             Stmt {
                 sql: "UPDATE person SET name = ? WHERE id = ?".into(),
                 params: vec![Some("X".into()), Some("1".into())],
+                real_params: vec![],
                 one_row: true,
             },
             Stmt {
                 sql: "INSERT INTO person (id) VALUES (?)".into(),
                 params: vec![Some("1".into())],
+                real_params: vec![],
                 one_row: true,
             },
         ];
-        assert!(d.apply(&bad, &AtomicBool::new(false)).is_err());
+        assert!(d.apply(&bad, &AtomicBool::new(false), ("main", "person")).is_err());
         assert_eq!(
             rows(&mut *d, "SELECT name FROM person WHERE id = 1"),
             [[Some("Anna".into())]]
@@ -306,17 +370,19 @@ mod tests {
             Stmt {
                 sql: "UPDATE person SET name = ? WHERE id = ?".into(),
                 params: vec![Some("X".into()), Some("1".into())],
+                real_params: vec![],
                 one_row: true,
             },
             // Someone else deleted row 99, so this matches nothing: it must not pass as "applied".
             Stmt {
                 sql: "DELETE FROM person WHERE id = ?".into(),
                 params: vec![Some("99".into())],
+                real_params: vec![],
                 one_row: true,
             },
         ];
         assert_eq!(
-            d.apply(&gone, &AtomicBool::new(false)),
+            d.apply(&gone, &AtomicBool::new(false), ("main", "person")),
             Err(crate::db::NOT_FOUND.to_string())
         );
         assert_eq!(

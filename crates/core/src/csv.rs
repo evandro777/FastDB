@@ -2,28 +2,45 @@
 use std::{
     fs,
     io::{self, Write},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
+    sync::atomic::{AtomicU64, Ordering},
 };
-
-use crate::db::Cell;
 
 /// Writes the export through a temporary file beside it, so a failure keeps the file that was there. Not
 /// `files::write_atomic`, which makes the folder private: this folder is the person's.
-pub fn save(path: &Path, columns: &[String], rows: &[Vec<Cell>]) -> io::Result<()> {
+pub fn save_rows<'a, R>(path: &Path, columns: &[String], rows: impl IntoIterator<Item = R>) -> io::Result<()>
+where
+    R: IntoIterator<Item = Option<&'a str>>,
+{
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     // A link stays a link: its target is what gets replaced.
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut name = std::ffi::OsString::from(".");
-    name.push(path.file_name().unwrap_or_default());
-    name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = path.with_file_name(name);
-    let written = fs::File::create(&tmp).and_then(|file| {
-        write(&mut io::BufWriter::new(&file), columns, rows)?;
+    let (tmp, file) = loop {
+        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".fastdb-{}-{serial}.tmp", std::process::id()));
+        if tmp == path {
+            continue;
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = (|| {
+        write_rows(&mut io::BufWriter::new(&file), columns, rows)?;
         if let Ok(old) = fs::metadata(&path) {
             file.set_permissions(old.permissions())?;
         }
         file.sync_all()?;
         fs::rename(&tmp, &path)
-    });
+    })();
     written.inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
@@ -37,7 +54,10 @@ fn field(out: &mut impl Write, v: &str) -> io::Result<()> {
     }
 }
 
-pub fn write(out: &mut impl Write, columns: &[String], rows: &[Vec<Cell>]) -> io::Result<()> {
+fn write_rows<'a, R>(out: &mut impl Write, columns: &[String], rows: impl IntoIterator<Item = R>) -> io::Result<()>
+where
+    R: IntoIterator<Item = Option<&'a str>>,
+{
     let mut line = |cells: &mut dyn Iterator<Item = &str>| -> io::Result<()> {
         for (i, v) in cells.enumerate() {
             if i > 0 {
@@ -49,7 +69,7 @@ pub fn write(out: &mut impl Write, columns: &[String], rows: &[Vec<Cell>]) -> io
     };
     line(&mut columns.iter().map(String::as_str))?;
     for r in rows {
-        line(&mut r.iter().map(|c| c.as_deref().unwrap_or("")))?;
+        line(&mut r.into_iter().map(|c| c.unwrap_or("")))?;
     }
     // A buffered writer dropped without this swallows "disk full".
     out.flush()
@@ -68,7 +88,14 @@ mod tests {
                 Ok(())
             }
         }
-        assert!(super::write(&mut std::io::BufWriter::new(Full), &["c".into()], &[]).is_err());
+        assert!(
+            super::write_rows(
+                &mut std::io::BufWriter::new(Full),
+                &["c".into()],
+                std::iter::empty::<[Option<&str>; 0]>()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -79,13 +106,13 @@ mod tests {
         let file = dir.join("r.csv");
         std::fs::write(&file, "old").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
-        // The temporary file cannot be made: the export fails before the old file is touched.
-        let tmp = dir.join(format!(".r.csv.{}.tmp", std::process::id()));
-        std::fs::create_dir(&tmp).unwrap();
-        assert!(super::save(&file, &["c".into()], &[]).is_err());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
-        std::fs::remove_dir(&tmp).unwrap();
-        super::save(&file, &["c".into()], &[]).unwrap();
+        let blocked = dir.join("directory");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("keep"), "old").unwrap();
+        assert!(super::save_rows(&blocked, &["c".into()], std::iter::empty::<[Option<&str>; 0]>()).is_err());
+        assert_eq!(std::fs::read_to_string(blocked.join("keep")).unwrap(), "old");
+        std::fs::remove_dir_all(blocked).unwrap();
+        super::save_rows(&file, &["c".into()], std::iter::empty::<[Option<&str>; 0]>()).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "c\r\n");
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no .tmp left");
@@ -93,15 +120,40 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_exports_publish_whole_files() {
+        let dir = std::env::temp_dir().join(format!("fastdb-csv-overlap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("result.csv");
+        let (writing, started) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let path = &path;
+            let first = scope.spawn(move || {
+                let rows = std::iter::once_with(|| {
+                    writing.send(()).unwrap();
+                    wait.recv().unwrap();
+                    [Some("first")]
+                });
+                super::save_rows(path, &["c".into()], rows)
+            });
+            started.recv().unwrap();
+            let second = super::save_rows(path, &["c".into()], [[Some("second")]]);
+            let after_second = std::fs::read_to_string(path);
+            resume.send(()).unwrap();
+            first.join().unwrap().unwrap();
+            second.unwrap();
+            assert_eq!(after_second.unwrap(), "c\r\nsecond\r\n");
+        });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "c\r\nfirst\r\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn quotes_only_when_needed() {
         let mut buf = Vec::new();
-        let rows = vec![vec![
-            Some("a,b".to_string()),
-            None,
-            Some("say \"hi\"\nnow".to_string()),
-            Some("x".to_string()),
-        ]];
-        super::write(&mut buf, &["c1".into(), "c2".into(), "c3".into(), "c4".into()], &rows).unwrap();
+        let rows = [[Some("a,b"), None, Some("say \"hi\"\nnow"), Some("x")]];
+        super::write_rows(&mut buf, &["c1".into(), "c2".into(), "c3".into(), "c4".into()], rows).unwrap();
         assert_eq!(
             String::from_utf8(buf).unwrap(),
             "c1,c2,c3,c4\r\n\"a,b\",,\"say \"\"hi\"\"\nnow\",x\r\n"

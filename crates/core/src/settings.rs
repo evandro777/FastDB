@@ -86,15 +86,15 @@ fn data_dir() -> Option<PathBuf> {
 }
 
 impl Settings {
-    pub fn load() -> Self {
-        data_dir().map_or_else(Self::default, |dir| Self::load_from(&dir))
+    pub fn load() -> std::io::Result<Self> {
+        data_dir().map_or_else(|| Ok(Self::default()), |dir| Self::load_from(&dir))
     }
 
-    fn load_from(dir: &Path) -> Self {
+    fn load_from(dir: &Path) -> std::io::Result<Self> {
         // The file is hand-edited; a bad one is moved aside so the next save() must not overwrite what the user wrote.
-        let mut s = read_or_backup(&dir.join("settings.toml"), |t| parse(t).map_err(|e| e.to_string())).0;
+        let mut s = read_or_backup(&dir.join("settings.toml"), |t| parse(t).map_err(|e| e.to_string()))?.0;
         s.normalize();
-        s
+        Ok(s)
     }
 
     fn normalize(&mut self) {
@@ -124,13 +124,10 @@ impl Settings {
         differs
     }
 
-    /// Atomic write so a crash can never leave a half-written file. Failures are reported on stderr;
-    /// the app keeps working with the in-memory settings.
-    pub fn save(&self) {
-        let Some(dir) = data_dir() else { return };
-        if let Err(e) = self.save_to(&dir) {
-            eprintln!("cannot save settings to {}: {e}", dir.display());
-        }
+    /// Atomic write so a crash can never leave a half-written file.
+    pub fn save(&self) -> std::io::Result<()> {
+        let dir = data_dir().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        self.save_to(&dir)
     }
 
     fn save_to(&self, dir: &Path) -> std::io::Result<()> {
@@ -216,7 +213,7 @@ mod tests {
             ..Settings::default()
         };
         s.save_to(&dir).unwrap();
-        let loaded = Settings::load_from(&dir);
+        let loaded = Settings::load_from(&dir).unwrap();
         assert_eq!(
             (
                 loaded.language.as_str(),
@@ -234,7 +231,7 @@ mod tests {
         let dir = temp_dir("bad");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("settings.toml"), "width = \"wide\"").unwrap();
-        assert_eq!(Settings::load_from(&dir).width, Settings::default().width);
+        assert_eq!(Settings::load_from(&dir).unwrap().width, Settings::default().width);
         assert!(
             fs::read_dir(&dir)
                 .unwrap()

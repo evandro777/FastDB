@@ -256,6 +256,22 @@ msgid "Could not save the file: {}"
 msgstr "Não foi possível salvar o arquivo: {}"
 
 msgctxt "Tr"
+msgid "Could not save settings or query tabs: {}"
+msgstr "Não foi possível salvar as configurações ou abas de consulta: {}"
+
+msgctxt "Tr"
+msgid "Could not back up settings. Saving is disabled until you resolve the error and restart FastDB. {}"
+msgstr "Não foi possível fazer uma cópia de segurança das configurações. Resolva o erro e reinicie o FastDB para voltar a salvar. {}"
+
+msgctxt "Tr"
+msgid "The server could not roll back all changes. Review your staged edits, then discard them and run the query again before retrying."
+msgstr "O servidor não conseguiu desfazer todas as alterações. Revise as alterações pendentes, descarte-as e execute a consulta novamente antes de tentar outra vez."
+
+msgctxt "Tr"
+msgid "Read-only: the result has a NULL or binary primary key."
+msgstr "Somente leitura: o resultado tem uma chave primária nula ou binária."
+
+msgctxt "Tr"
 msgid "Delete “{}”?"
 msgstr "Excluir “{}”?"
 
@@ -320,6 +336,10 @@ msgid "Enter the server's host name."
 msgstr "Informe o nome do servidor."
 
 msgctxt "Tr"
+msgid "Enter the password for this server and user, or select Remove saved password to connect without one."
+msgstr "Informe a senha deste servidor e usuário, ou selecione Remover senha salva para conectar sem senha."
+
+msgctxt "Tr"
 msgid "The changes were not applied"
 msgstr "As alterações não foram aplicadas"
 
@@ -354,6 +374,18 @@ msgstr "Esta aba tem uma transação aberta. Execute COMMIT ou ROLLBACK primeiro
 msgctxt "Tr"
 msgid "The connection was lost with a transaction open, so the server undid it. Nothing ran now."
 msgstr "A conexão caiu com uma transação aberta, e o servidor a desfez. Nada foi executado agora."
+
+msgctxt "Tr"
+msgid "FastDB could not confirm whether the changes were saved. Review your staged edits, then discard them and run the query again before retrying."
+msgstr "O FastDB não conseguiu confirmar se as alterações foram salvas. Revise as alterações pendentes, descarte-as e execute a consulta novamente antes de tentar outra vez."
+
+msgctxt "Tr"
+msgid "Preparing SQL preview…"
+msgstr "Preparando a prévia do SQL…"
+
+msgctxt "Tr"
+msgid "Could not verify that the table still supports rollback. Discard the changes and run the query again."
+msgstr "Não foi possível confirmar que a tabela ainda permite desfazer alterações. Descarte as alterações e execute a consulta novamente."
 
 msgctxt "Tr"
 msgid "The connection was changed. Discard the changes and run the query again."

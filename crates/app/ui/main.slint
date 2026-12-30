@@ -44,6 +44,7 @@ export global Tr {
     public pure function key-hidden() -> string { return @tr("Read-only: select the primary key column too, to edit."); }
     public pure function no-key() -> string { return @tr("Read-only: this table has no primary key."); }
     public pure function untyped-key() -> string { return @tr("Read-only: the primary key has no declared type."); }
+    public pure function unsafe-key() -> string { return @tr("Read-only: the result has a NULL or binary primary key."); }
     public pure function applied(n: int) -> string { return n == 1 ? @tr("1 row changed.") : @tr("{} rows changed.", n); }
     public pure function connected() -> string { return @tr("Connected."); }
     public pure function saved-csv(path: string) -> string { return @tr("Saved {}", path); }
@@ -65,6 +66,7 @@ export global Tr {
     public pure function close-label() -> string { return @tr("Close tab"); }
     public pure function need-file() -> string { return @tr("Choose a database file."); }
     public pure function need-host() -> string { return @tr("Enter the server's host name."); }
+    public pure function new-account-password() -> string { return @tr("Enter the password for this server and user, or select Remove saved password to connect without one."); }
     public pure function apply-failed-title() -> string { return @tr("The changes were not applied"); }
     public pure function secret-title() -> string { return @tr("The keyring is not available"); }
     public pure function ok() -> string { return @tr("OK"); }
@@ -73,11 +75,17 @@ export global Tr {
     public pure function in-transaction() -> string { return @tr("This tab has a transaction open. Run COMMIT or ROLLBACK first."); }
     public pure function lost() -> string { return @tr("The connection was lost with a transaction open, so the server undid it. Nothing ran now."); }
     public pure function connection-changed() -> string { return @tr("The connection was changed. Discard the changes and run the query again."); }
+    public pure function apply-unknown() -> string { return @tr("FastDB could not confirm whether the changes were saved. Review your staged edits, then discard them and run the query again before retrying."); }
+    public pure function apply-partial-rollback() -> string { return @tr("The server could not roll back all changes. Review your staged edits, then discard them and run the query again before retrying."); }
+    public pure function preparing-apply() -> string { return @tr("Preparing SQL preview…"); }
+    public pure function edit-target-changed() -> string { return @tr("Could not verify that the table still supports rollback. Discard the changes and run the query again."); }
     public pure function quit-title() -> string { return @tr("Quit FastDB?"); }
     public pure function quit-body() -> string { return @tr("Running queries are cut off, and changes that were not applied are lost."); }
     public pure function not-formatted() -> string { return @tr("Not formatted: the formatter would change what this statement does."); }
     public pure function quit-label() -> string { return @tr("Quit"); }
     public pure function row-gone() -> string { return @tr("A row could not be found: it was changed or removed by someone else, so nothing was applied. Run the query again to see the current rows."); }
+    public pure function settings-save-failed(error: string) -> string { return @tr("Could not save settings or query tabs: {}", error); }
+    public pure function settings-backup-failed(error: string) -> string { return @tr("Could not back up settings. Saving is disabled until you resolve the error and restart FastDB. {}", error); }
 }
 
 component SettingsDialog inherits Dialog {
@@ -306,6 +314,7 @@ export component Main inherits Window {
     in property <string> error;
     in property <string> status-left;
     in property <string> status-right;
+    in property <string> settings-save-error;
     in property <string> result-count;
     in property <string> readonly-note;
     in property <int> pending-count: 0;
@@ -336,6 +345,7 @@ export component Main inherits Window {
     in-out property <bool> closed-tabs-open: false;
     in property <[ClosedTabInfo]> closed-tabs;
     in property <string> apply-sql;
+    in property <bool> apply-ready;
     in property <int> apply-count;
     in property <string> apply-target;
     in property <int> apply-inserts;
@@ -382,8 +392,10 @@ export component Main inherits Window {
     callback discard();
     callback apply-request();
     callback apply-confirm();
+    callback apply-dismissed();
     callback connect-save();
     callback connect-test();
+    callback connect-fields-changed();
     callback connect-choose-file();
     callback confirm-accepted();
     callback confirm-dismissed();
@@ -400,6 +412,16 @@ export component Main inherits Window {
         root.apply-theme();
         editor.focus-editor();
     }
+    changed c-host => { root.connect-fields-changed(); }
+    changed c-port => { root.connect-fields-changed(); }
+    changed c-user => { root.connect-fields-changed(); }
+    changed c-kind => { root.connect-fields-changed(); }
+    changed c-password => { root.connect-fields-changed(); }
+    changed c-forget-password => { root.connect-fields-changed(); }
+    changed c-database => { root.connect-fields-changed(); }
+    changed c-path => { root.connect-fields-changed(); }
+    changed connect-open => { root.connect-fields-changed(); }
+
     changed color-scheme-index => {
         root.apply-theme();
         root.theme-changed(root.color-scheme-index);
@@ -1022,6 +1044,17 @@ export component Main inherits Window {
                     }
                 }
 
+                if root.settings-save-error != "": HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 8px;
+                    Text {
+                        text: root.settings-save-error;
+                        color: Family.danger;
+                        font-size: Family.caption;
+                        wrap: word-wrap;
+                    }
+                }
+
                 // The status bar: what happened on the left, what to do about edits on the right.
                 Rectangle {
                     height: 40px;
@@ -1166,6 +1199,7 @@ export component Main inherits Window {
         width: root.width;
         height: root.height;
         sql: root.apply-sql;
+        ready: root.apply-ready;
         count: root.apply-count;
         target: root.apply-target;
         inserts: root.apply-inserts;
@@ -1179,6 +1213,7 @@ export component Main inherits Window {
         }
         dismiss => {
             root.apply-open = false;
+            root.apply-dismissed();
             editor.focus-editor();
         }
     }
