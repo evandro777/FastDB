@@ -11,6 +11,7 @@ pub(super) fn refresh_tree(app: &mut App, ui: &Main) {
         app.selected,
         &loading,
         &none,
+        &app.table_filter,
     );
     app.rows = nodes;
     // A pick that no longer has a row (its connection was refreshed or deleted) must not be used as an index later.
@@ -45,6 +46,7 @@ pub(super) fn flatten(
     selected: Option<Node>,
     loading: &str,
     none: &str,
+    filter: &str,
 ) -> (Vec<TreeRow>, Vec<Node>) {
     let (mut rows, mut refs) = (Vec::new(), Vec::new());
     let mut push = |kind: i32, label: &str, depth: i32, expanded: bool, busy: bool, error: bool, node: Node| {
@@ -70,8 +72,20 @@ pub(super) fn flatten(
             push(3, e, 0, false, false, true, Node::Text);
         }
         for (di, d) in n.dbs.iter().enumerate() {
-            push(1, &d.name, 0, d.expanded, d.loading, false, Node::Db(ci, di));
-            if !d.expanded {
+            let matches = |name: &str| filter.is_empty() || name.to_lowercase().contains(filter);
+            if !filter.is_empty() && !d.loading && d.error.is_none() && !d.tables.iter().any(|t| matches(t)) {
+                continue;
+            }
+            push(
+                1,
+                &d.name,
+                0,
+                d.expanded || !filter.is_empty(),
+                d.loading,
+                false,
+                Node::Db(ci, di),
+            );
+            if !d.expanded && filter.is_empty() {
                 continue;
             }
             if d.loading {
@@ -84,11 +98,34 @@ pub(super) fn flatten(
                 push(3, none, 1, false, false, false, Node::Text);
             }
             for (ti, t) in d.tables.iter().enumerate() {
-                push(2, t, 1, false, false, false, Node::Table(ci, di, ti));
+                if matches(t) {
+                    push(2, t, 1, false, false, false, Node::Table(ci, di, ti));
+                }
             }
         }
     }
     (rows, refs)
+}
+
+pub(super) fn load_filter_tables(app: &mut App) {
+    if app.table_filter.is_empty() {
+        return;
+    }
+    let Some(id) = &app.side else { return };
+    let Some(ci) = app.conn_index(id) else { return };
+    let Some(node) = app.nodes.get(id).filter(|node| node.session.is_some()) else {
+        return;
+    };
+    let waiting: Vec<_> = node
+        .dbs
+        .iter()
+        .enumerate()
+        .filter(|(_, db)| !db.loaded && !db.loading)
+        .map(|(di, _)| di)
+        .collect();
+    for di in waiting {
+        queue_tables(app, ci, di);
+    }
 }
 
 /// Lists the databases of a connection (once), on the connection's own session.
@@ -119,6 +156,11 @@ pub(super) fn ensure_databases(app: &mut App, ui: &Main, id: &str) {
 }
 
 pub(super) fn load_tables(app: &mut App, ui: &Main, ci: usize, di: usize) {
+    queue_tables(app, ci, di);
+    refresh_tree(app, ui);
+}
+
+fn queue_tables(app: &mut App, ci: usize, di: usize) {
     let id = app.settings.connections[ci].id.clone();
     let Some(node) = app.nodes.get_mut(&id) else { return };
     let run = node.run;
@@ -137,7 +179,6 @@ pub(super) fn load_tables(app: &mut App, ui: &Main, ci: usize, di: usize) {
             result: d.map_err(str::to_string).and_then(|d| d.tables(&name)),
         });
     }
-    refresh_tree(app, ui);
 }
 
 /// The tree gave a click on row `i`: a connection or database opens or closes, a table is picked.
@@ -148,7 +189,9 @@ pub(super) fn tree_clicked(app: &mut App, ui: &Main, i: usize) {
         Node::Db(ci, di) => {
             let id = app.settings.connections[ci].id.clone();
             let d = &mut app.nodes.get_mut(&id).expect("a database row has its connection").dbs[di];
-            d.expanded = !d.expanded;
+            if app.table_filter.is_empty() {
+                d.expanded = !d.expanded;
+            }
             if d.expanded && !d.loaded {
                 load_tables(app, ui, ci, di);
             }
@@ -158,7 +201,7 @@ pub(super) fn tree_clicked(app: &mut App, ui: &Main, i: usize) {
     refresh_tree(app, ui);
 }
 
-/// Opens the rows of a table in a tab of its own (the tab that already shows it is brought forward and run again).
+/// Open a table once. Returning to its tab keeps the result and the editor where they were.
 pub(super) fn browse(app: &mut App, ui: &Main, ci: usize, di: usize, ti: usize) {
     let cfg = &app.settings.connections[ci];
     let (id, kind) = (cfg.id.clone(), cfg.kind);
@@ -167,26 +210,37 @@ pub(super) fn browse(app: &mut App, ui: &Main, ci: usize, di: usize, ti: usize) 
     // One more than is shown: see `worker::run_script`.
     let sql = kind.browse_sql(&db_name, &table, BROWSE_ROWS + 1);
     remember_scroll(app, ui);
-    let job = Job {
-        statements: vec![sql.clone()],
-        database: db_name.clone(),
-        browse: Some((db_name.clone(), table.clone())),
-    };
     let existing = app.tabs.iter().position(|t| {
         t.conn.as_ref() == Some(&id)
             && t.browse
                 .as_ref()
                 .is_some_and(|(_, d, tb)| *d == db_name && *tb == table)
     });
-    match existing {
-        Some(i) => app.active = i,
-        None => {
-            app.add_tab(Some(id), db_name.clone(), &sql, Some(table.clone()));
-            app.tab().browse = Some((sql, db_name, table));
-        }
+    if let Some(i) = existing {
+        app.active = i;
+        arrive(app, ui);
+        return;
     }
+    app.add_tab(Some(id), db_name.clone(), &sql, Some(table.clone()));
+    app.tab().browse = Some((sql, db_name, table));
     arrive(app, ui);
-    // The browse query itself, not `run`: an existing tab's editor may hold anything by now.
+    refresh_rows(app, ui);
+}
+
+pub(super) fn refresh_rows(app: &mut App, ui: &Main) {
+    crate::commit_typing(app, ui);
+    let Some((sql, database, table)) = app.tab().browse.clone() else {
+        return;
+    };
+    // The editor may now contain other SQL. Refresh only the original browse query.
+    let buf = &app.tab().editor.buf;
+    let origin = (buf.text() == sql).then(|| (buf.revision(), std::iter::once(0..sql.len()).collect()));
+    let job = Job {
+        statements: vec![sql],
+        browse: Some((database.clone(), table)),
+        database,
+        origin,
+    };
     submit(app, ui, app.active, job);
 }
 
@@ -217,6 +271,8 @@ pub(super) fn tree_action(app: &mut App, ui: &Main, i: usize, action: i32) {
 pub(super) fn show_connection(app: &mut App, ui: &Main, id: Option<String>) {
     remember_scroll(app, ui);
     app.selected = None;
+    app.table_filter.clear();
+    ui.set_table_filter("".into());
     app.side = id.clone();
     app.save_settings();
     if let Some(id) = &id {

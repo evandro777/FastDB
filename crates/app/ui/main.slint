@@ -1,7 +1,7 @@
-import { Button, ComboBox, Palette, ScrollView } from "std-widgets.slint";
+import { Button, ComboBox, Palette, ScrollView, TextEdit } from "std-widgets.slint";
 import { Family } from "family.slint";
 import { AboutCard, PrefRow } from "about.slint";
-import { AlertIcon, CloseButton, GhostButton, IconButton, MenuButton, TabItem } from "controls.slint";
+import { AlertIcon, GhostButton, IconButton, MenuButton, SearchBox } from "controls.slint";
 import { Editor, GutterRow, SelRect, Span } from "@code-edit/editor.slint";
 import { Grid, GridColumn, GridRow } from "grid.slint";
 import { Tree, TreeRow } from "tree.slint";
@@ -9,11 +9,22 @@ import { Divider } from "divider.slint";
 import { ApplyDialog, CellDialog, ClosedTabInfo, ClosedTabsDialog, ConfirmDialog, ConnectDialog, Dialog, Param, ParamsDialog, RenameDialog } from "dialogs.slint";
 import { FindBar } from "find.slint";
 
-export struct TabInfo { title: string, busy: bool, pending: bool }
+export struct TabInfo { title: string, label: string, x: length, width: length, busy: bool, pending: bool, transaction: bool }
 
 // Strings built in Rust go through this global (never `format!` user-visible text in Rust). Each count has its own
 // singular, so a result never reads "1 rows".
 export global Tr {
+    public pure function tab-transaction(title: string) -> string { return @tr("{} (transaction open)", title); }
+    public pure function query-failed() -> string { return @tr("Query failed"); }
+    public pure function statement-failed(index: int, total: int) -> string { return @tr("Statement {} of {} failed", index, total); }
+    public pure function default-value() -> string { return @tr("Default"); }
+    public pure function apply-target(db: string, table: string) -> string { return @tr("Table: {}.{}", db, table); }
+    public pure function discard-title(n: int) -> string { return n == 1 ? @tr("Discard 1 change?") : @tr("Discard {} changes?", n); }
+    public pure function discard-body() -> string { return @tr("The result will return to the values last read from the database."); }
+    public pure function discard-label() -> string { return @tr("Discard changes"); }
+    public pure function tab-running(title: string) -> string { return @tr("{} (running)", title); }
+    public pure function tab-pending(title: string) -> string { return @tr("{} (pending changes)", title); }
+    public pure function query-readonly() -> string { return @tr("Read-only: these results could not be matched to an editable table."); }
     public pure function rows(n: int) -> string { return n == 1 ? @tr("1 row") : @tr("{} rows", n); }
     public pure function affected(n: int) -> string { return n == 1 ? @tr("1 row affected") : @tr("{} rows affected", n); }
     public pure function statements(n: int) -> string { return n == 1 ? @tr("1 statement") : @tr("{} statements", n); }
@@ -136,6 +147,37 @@ component About inherits Dialog {
     }
 }
 
+component QueryTabClose inherits FocusScope {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    key-pressed(event) => {
+        if event.text == Key.Return || event.text == " " { root.clicked(); return accept; }
+        return reject;
+    }
+    Rectangle {
+        border-radius: Family.control-radius;
+        background: touch.has-hover ? Palette.foreground.with-alpha(0.1) : transparent;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: Palette.accent-background;
+    }
+    Path {
+        width: 12px;
+        height: 12px;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        commands: "M 1 1 L 11 11 M 11 1 L 1 11";
+        stroke: Palette.foreground.with-alpha(touch.has-hover || root.has-focus ? 1 : root.active ? 0.75 : 0.48);
+        stroke-width: 1.6px;
+        stroke-line-cap: round;
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    Tooltip { text: @markdown("\{root.label}"); }
+}
+
 export component Main inherits Window {
     in property <string> version;
     in-out property <bool> settings-open: false;
@@ -148,10 +190,12 @@ export component Main inherits Window {
     in-out property <int> cell-row: 0;
     in-out property <int> cell-col: 0;
     in-out property <string> cell-title;
+    in property <bool> cell-readonly;
+    private property <int> grid-focus-seq;
     in-out property <string> cell-text;
     in-out property <bool> rename-open: false;
     in-out property <string> rename-text;
-    out property <bool> any-dialog: root.settings-open || root.about-open || root.connect-open || root.confirm-open || root.apply-open || root.cell-open || root.rename-open || root.closed-tabs-open || root.params-open;
+    out property <bool> any-dialog: root.settings-open || root.about-open || root.connect-open || root.confirm-open || root.apply-open || root.cell-open || root.rename-open || root.closed-tabs-open || root.params-open || root.open-list || root.sql-preview-open;
     // The values asked for the `:name` parameters of a run.
     in-out property <bool> params-open: false;
     in property <[Param]> params;
@@ -198,10 +242,29 @@ export component Main inherits Window {
     in property <[string]> db-names;
     in-out property <int> db-index: 0;
     in property <bool> running: false;
+    in property <bool> transaction-open;
+    in property <string> error-heading;
+    in property <bool> can-go-to-error;
+    in property <bool> can-open-failed-sql;
+    in property <bool> can-show-executed-sql;
+    in property <string> result-source;
+    in property <bool> result-sql-changed;
+    in-out property <bool> sql-preview-open;
+    in property <bool> sql-preview-failed;
+    in property <string> sql-preview-text;
+    in property <int> sql-preview-lines;
+    in-out property <bool> open-list;
+    in property <[ClosedTabInfo]> open-tabs;
+    callback pick-open-tab(int);
+    callback inspect-result-sql(bool);
+    in-out property <string> table-filter;
+    callback table-filter-edited(string);
+    in property <bool> can-refresh-rows;
 
     // The editor: Rust owns the text, caret and selection; these are what it draws.
     in property <[Span]> spans <=> editor.spans;
     in property <[SelRect]> selection <=> editor.selection;
+    in property <[int]> statement-rows;
     in property <[Span]> marks <=> editor.marks;
     in property <[SelRect]> tab-marks <=> editor.tab-marks;
     in property <[SelRect]> carets <=> editor.carets;
@@ -243,6 +306,7 @@ export component Main inherits Window {
     in property <string> error;
     in property <string> status-left;
     in property <string> status-right;
+    in property <string> result-count;
     in property <string> readonly-note;
     in property <int> pending-count: 0;
     // Scrolls the grid to a row when `reveal-seq` changes (a new row at the end can be out of sight).
@@ -273,7 +337,10 @@ export component Main inherits Window {
     in property <[ClosedTabInfo]> closed-tabs;
     in property <string> apply-sql;
     in property <int> apply-count;
-    in property <bool> apply-deletes;
+    in property <string> apply-target;
+    in property <int> apply-inserts;
+    in property <int> apply-updates;
+    in property <int> apply-deletes;
 
     // A worker thread has an answer waiting; the grammars have finished loading.
     callback thread-event();
@@ -291,8 +358,12 @@ export component Main inherits Window {
     callback reopen-closed-tab(int);
     callback db-changed(int);
     callback run(bool);
+    callback run-script();
     callback stop();
     callback export-csv();
+    callback refresh-rows();
+    callback resize-column(int, length);
+    callback fit-column(int);
     callback tree-clicked(int);
     callback tree-opened(int);
     callback tree-action(int, int);
@@ -304,6 +375,9 @@ export component Main inherits Window {
     callback set-null(int, int);
     callback delete-row(int);
     callback copy-cell(int, int);
+    callback revert-cell(int, int);
+    callback restore-row(int);
+    callback view-cell(int, int);
     callback add-row();
     callback discard();
     callback apply-request();
@@ -333,13 +407,15 @@ export component Main inherits Window {
     changed language-index => { root.language-changed(root.language-index); }
     changed indent-index => { root.indent-changed(root.indent-index); }
 
-    private property <length> tab-width: 176px;
     // Keeps the active tab inside the strip (Ctrl+Tab can land on one scrolled out of sight).
-    changed active-tab => {
-        if root.active-tab * root.tab-width < -tabs-flick.content-x {
-            tabs-flick.content-x = -root.active-tab * root.tab-width;
-        } else if (root.active-tab + 1) * root.tab-width > -tabs-flick.content-x + tabs-flick.width {
-            tabs-flick.content-x = tabs-flick.width - (root.active-tab + 1) * root.tab-width;
+    public function reveal-active-tab() {
+        if root.active-tab < 0 || root.active-tab >= root.tabs.length { return; }
+        let tab = root.tabs[root.active-tab];
+        let right = tab.x + tab.width;
+        if tab.x < -tabs-flick.content-x || tab.width > tabs-flick.width {
+            tabs-flick.content-x = -tab.x;
+        } else if right > -tabs-flick.content-x + tabs-flick.width {
+            tabs-flick.content-x = tabs-flick.width - right;
         }
     }
 
@@ -377,11 +453,12 @@ export component Main inherits Window {
                         }
                     }
                     // Which connection the tree shows: one at a time. Manage adds, edits and deletes them.
-                    HorizontalLayout {
+                    if root.conn-names.length > 0: HorizontalLayout {
                         spacing: 8px;
                         ComboBox {
                             horizontal-stretch: 1;
                             min-width: 0px;
+                            accessible-label: @tr("Connection");
                             enabled: root.conn-names.length > 0;
                             model: root.conn-names;
                             current-index <=> root.side-index;
@@ -421,13 +498,21 @@ export component Main inherits Window {
                             }
                         }
                     }
+                    if root.conn-names.length > 0: SearchBox {
+                        placeholder: @tr("Filter tables");
+                        accessible-role: groupbox;
+                        accessible-label: @tr("Filter tables");
+                        text <=> root.table-filter;
+                        edited(term) => { root.table-filter-edited(term); }
+                    }
                     if root.tree.length == 0: VerticalLayout {
                         vertical-stretch: 1;
                         alignment: start;
                         padding: 8px;
                         spacing: 12px;
                         Text {
-                            text: root.conn-names.length == 0 ? @tr("No connections yet.") : @tr("Nothing to show yet.");
+                            text: root.conn-names.length == 0 ? @tr("No connections yet.")
+                                : root.table-filter != "" ? @tr("No matching tables") : @tr("Nothing to show yet.");
                             color: Family.muted;
                             wrap: word-wrap;
                             min-width: 0px;
@@ -452,46 +537,106 @@ export component Main inherits Window {
                 horizontal-stretch: 1;
                 min-width: 0px;
                 // The query tabs: one editor and its results each, with a + to open another.
-                Rectangle {
+                tab-strip := Rectangle {
                     height: 32px;
                     Rectangle { y: parent.height - 1px; height: 1px; background: Family.hairline; }
                     HorizontalLayout {
+                        x: 0px;
+                        width: parent.width;
                         tabs-flick := Flickable {
                             horizontal-stretch: 1;
                             min-width: 0px;
                             interactive: false;
-                            content-width: root.tabs.length * root.tab-width;
+                            content-width: root.tabs.length == 0 ? 0px : root.tabs[root.tabs.length - 1].x + root.tabs[root.tabs.length - 1].width;
+                            changed width => { root.reveal-active-tab(); }
                             for tab[i] in root.tabs: Rectangle {
-                                x: i * root.tab-width;
-                                width: root.tab-width;
+                                x: tab.x;
+                                width: tab.width;
                                 height: tabs-flick.height;
+                                background: Palette.foreground.with-alpha(i == root.active-tab ? 0.08 : tab-touch.has-hover ? 0.045 : 0);
+                                if i == root.active-tab: Rectangle {
+                                    y: parent.height - 2px;
+                                    height: 2px;
+                                    background: Palette.accent-background;
+                                }
+                                if tab-keys.has-focus: Rectangle {
+                                    border-width: 2px;
+                                    border-color: Palette.accent-background;
+                                    border-radius: Family.control-radius;
+                                }
                                 ContextMenuArea {
                                     Menu {
                                         MenuItem { title: @tr("Rename tab"); activated => { root.rename-tab(i); } }
                                     }
-                                    TabItem {
-                                        width: parent.width - 24px;
+                                    tab-keys := FocusScope {
+                                        x: 0px;
+                                        width: parent.width - 28px;
                                         height: parent.height;
-                                        title: tab.title;
-                                        active: i == root.active-tab;
-                                        // A tab with edits not yet applied shows the marker, so closing it is not a surprise.
-                                        dot: tab.pending || tab.busy;
-                                        dot-color: tab.pending ? Family.warning : Family.info;
-                                        middle-clicked => {
-                                            root.close-tab(i);
-                                            editor.focus-editor();
+                                        accessible-role: AccessibleRole.tab;
+                                        accessible-label: tab.label;
+                                        accessible-item-selected: i == root.active-tab;
+                                        accessible-action-default => { self.activate(); }
+                                        function activate() { root.switch-tab(i); editor.focus-editor(); }
+                                        key-pressed(event) => {
+                                            if event.text == Key.Return || event.text == " " {
+                                                self.activate();
+                                                return accept;
+                                            }
+                                            return reject;
                                         }
-                                        clicked => {
-                                            root.switch-tab(i);
-                                            editor.focus-editor();
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 4px;
+                                            spacing: 4px;
+                                            Text {
+                                                text: tab.title;
+                                                overflow: elide;
+                                                min-width: 0px;
+                                                horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                                font-weight: i == root.active-tab ? Family.section-weight : 400;
+                                                color: i == root.active-tab ? Palette.foreground : Family.muted;
+                                            }
+                                            if tab.busy: VerticalLayout {
+                                                alignment: center;
+                                                width: 12px;
+                                                Image {
+                                                    source: @image-url("icons/history.svg");
+                                                    width: 12px;
+                                                    height: 12px;
+                                                    colorize: Family.info;
+                                                }
+                                            }
+                                            if tab.pending: Text {
+                                                text: "•";
+                                                color: Family.warning;
+                                                vertical-alignment: center;
+                                            }
+                                            if tab.transaction: VerticalLayout {
+                                                alignment: center;
+                                                width: 12px;
+                                                Image { source: @image-url("icons/database.svg"); width: 12px; height: 12px; colorize: Family.muted; }
+                                            }
                                         }
+                                        tab-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { tab-keys.activate(); }
+                                            pointer-event(event) => {
+                                                if event.button == PointerEventButton.middle && event.kind == PointerEventKind.up {
+                                                    root.close-tab(i);
+                                                    editor.focus-editor();
+                                                }
+                                            }
+                                        }
+                                        Tooltip { text: @markdown("\{tab.label}"); }
                                     }
-                                    CloseButton {
+                                    QueryTabClose {
                                         x: parent.width - 26px;
                                         y: 2px;
                                         width: 24px;
                                         height: 28px;
                                         label: @tr("Close tab");
+                                        active: i == root.active-tab;
                                         clicked => {
                                             root.close-tab(i);
                                             editor.focus-editor();
@@ -515,44 +660,62 @@ export component Main inherits Window {
                             height: 32px;
                             clicked => { root.closed-tabs-open = true; }
                         }
+                        if tabs-flick.content-width > tab-strip.width - 2 * Family.control-height: IconButton {
+                            glyph: @image-url("icons/chevron-down.svg");
+                            label: @tr("List query tabs");
+                            clicked => { root.open-list = true; }
+                        }
                     }
                 }
 
                 // Where this tab runs, and the actions on it.
                 HorizontalLayout {
                     padding: 8px;
+                    padding-left: 12px;
                     spacing: 8px;
-                    ComboBox {
-                        width: 160px;
+                    if root.conn-names.length > 0: Text {
+                        text: @tr("Database");
+                        color: Family.muted;
+                        vertical-alignment: center;
+                    }
+                    if root.conn-names.length > 0: ComboBox {
+                        preferred-width: 160px;
+                        min-width: 72px;
+                        horizontal-stretch: 0;
+                        accessible-label: @tr("Database");
                         enabled: root.db-names.length > 0;
                         model: root.db-names;
                         current-index <=> root.db-index;
                         selected(_) => { root.db-changed(root.db-index); }
                     }
+                    if root.transaction-open: Text {
+                        text: @tr("Transaction open");
+                        color: Family.warning;
+                        font-weight: Family.section-weight;
+                        vertical-alignment: center;
+                    }
                     Button {
-                        text: @tr("Run");
-                        icon: @image-url("icons/play.svg");
+                        text: root.running ? @tr("Stop") : root.has-selection ? @tr("Run selection") : @tr("Run");
                         primary: true;
-                        enabled: !root.running && root.db-names.length > 0;
+                        enabled: root.running || root.db-names.length > 0;
                         clicked => {
-                            root.run(false);
+                            if root.running { root.stop(); } else { root.run(false); }
                             editor.focus-editor();
                         }
                     }
                     Button {
-                        text: @tr("Stop");
-                        icon: @image-url("icons/square.svg");
-                        enabled: root.running;
+                        text: @tr("Run script");
+                        enabled: !root.running && root.db-names.length > 0;
                         clicked => {
-                            root.stop();
+                            root.run-script();
                             editor.focus-editor();
                         }
                     }
                     Rectangle { horizontal-stretch: 1; }
-                    IconButton {
-                        glyph: @image-url("icons/download.svg");
-                        label: @tr("Export result as CSV");
-                        clicked => { root.export-csv(); }
+                    if root.can-refresh-rows && root.result-kind != 1: Button {
+                        text: @tr("Refresh rows");
+                        enabled: !root.running;
+                        clicked => { root.refresh-rows(); }
                     }
                 }
 
@@ -624,31 +787,74 @@ export component Main inherits Window {
                         }
                     }
                     Rectangle {
+                        y: 0px;
+                        height: area.editor-h;
+                        clip: true;
+                        // FastCodeEdit starts its rows after 16 px of padding.
+                        for row in root.statement-rows: Rectangle {
+                            x: 7px;
+                            y: 16px + row * editor.line-height + editor.scroll;
+                            width: 2px;
+                            height: editor.line-height;
+                            background: Palette.accent-background.with-alpha(0.65);
+                        }
+                    }
+                    splitter := FocusScope {
                         y: area.editor-h;
-                        height: 7px;
-                        background: Palette.alternate-background;
+                        height: 10px;
+                        accessible-role: slider;
+                        accessible-label: @tr("Resize editor and results");
+                        accessible-value: "\{Math.round(area.split * 100)}%";
+                        accessible-action-increment => { self.adjust(0.05); }
+                        accessible-action-decrement => { self.adjust(-0.05); }
+                        function adjust(delta: float) { area.split = clamp(area.split + delta, 0.1, 0.85); }
+                        key-pressed(event) => {
+                            if event.text == Key.UpArrow { self.adjust(-0.05); return accept; }
+                            if event.text == Key.DownArrow { self.adjust(0.05); return accept; }
+                            if event.text == Key.Return { area.split = 0.4; return accept; }
+                            return reject;
+                        }
+                        Rectangle {
+                            background: Palette.alternate-background;
+                            border-width: root.any-dialog ? 0px : splitter.has-focus || split-touch.has-hover ? 1px : 0px;
+                            border-color: Palette.accent-background;
+                        }
                         Rectangle { y: 0px; height: 1px; background: Family.hairline; }
                         Rectangle { y: parent.height - 1px; height: 1px; background: Family.hairline; }
+                        Rectangle {
+                            width: 28px;
+                            height: 3px;
+                            border-radius: 2px;
+                            background: splitter.has-focus || split-touch.has-hover ? Palette.accent-background : Family.muted;
+                        }
                         property <length> grab;
-                        TouchArea {
+                        split-touch := TouchArea {
                             mouse-cursor: row-resize;
-                            pointer-event(e) => { if e.kind == PointerEventKind.down { parent.grab = self.mouse-y; } }
+                            pointer-event(e) => {
+                                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                    splitter.focus();
+                                    splitter.grab = self.mouse-y;
+                                }
+                            }
+                            double-clicked => { area.split = 0.4; }
                             moved => {
                                 if self.pressed {
-                                    area.split = max(0.1, min(0.85, (self.absolute-position.y + self.mouse-y - parent.grab - area.absolute-position.y) / area.height));
+                                    area.split = clamp((self.absolute-position.y + self.mouse-y - splitter.grab - area.absolute-position.y) / area.height, 0.1, 0.85);
                                 }
                             }
                         }
                     }
                     Rectangle {
-                        y: area.editor-h + 7px;
+                        y: area.editor-h + splitter.height;
                         height: parent.height - self.y;
                         clip: true;
                         if root.result-kind == 1: Grid {
+                            y: result-summary.height;
+                            height: parent.height - self.y;
                             columns: root.columns;
                             rows: root.rows;
                             content-width: root.grid-width;
-                            editable: root.editable;
+                            editable: root.editable && !root.running;
                             reveal-row: root.reveal-row;
                             reveal-seq: root.reveal-seq;
                             cell-edited(r, c, t) => { root.cell-edited(r, c, t); }
@@ -659,6 +865,12 @@ export component Main inherits Window {
                             set-null(r, c) => { root.set-null(r, c); }
                             delete-row(r) => { root.delete-row(r); }
                             copy-cell(r, c) => { root.copy-cell(r, c); }
+                            revert-cell(r, c) => { root.revert-cell(r, c); }
+                            restore-row(r) => { root.restore-row(r); }
+                            view-cell(r, c) => { root.view-cell(r, c); }
+                            focus-seq: root.grid-focus-seq;
+                            resize-column(c, value) => { root.resize-column(c, value); }
+                            fit-column(c) => { root.fit-column(c); }
                         }
                         if root.result-kind == 1 && root.rows.length == 0: Text {
                             x: 0px;
@@ -675,31 +887,137 @@ export component Main inherits Window {
                             alignment: start;
                             Text { text: root.message; font-size: Family.title; font-weight: Family.section-weight; wrap: word-wrap; min-width: 0px; }
                         }
-                        if root.result-kind == 3: HorizontalLayout {
+                        if root.result-kind == 3: VerticalLayout {
                             padding: 16px;
                             spacing: 8px;
                             alignment: start;
-                            VerticalLayout { alignment: start; padding-top: 3px; AlertIcon { tone: Family.danger; } }
-                            // Read-only TextInput: the error can be selected and copied.
-                            TextInput {
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                AlertIcon { tone: Family.danger; }
+                                Text { text: root.error-heading; font-weight: Family.section-weight; vertical-alignment: center; }
+                            }
+                            TextEdit {
                                 text: root.error;
                                 read-only: true;
                                 wrap: word-wrap;
-                                color: Family.danger;
                                 font-size: Family.body;
-                                horizontal-stretch: 1;
                                 min-width: 0px;
+                                preferred-height: 80px;
+                            }
+                            if root.can-open-failed-sql: HorizontalLayout {
+                                alignment: start;
+                                Button {
+                                    text: root.can-go-to-error ? @tr("Go to statement") : @tr("Show failed SQL");
+                                    clicked => { root.inspect-result-sql(true); }
+                                }
                             }
                         }
                         if root.result-kind == 0: VerticalLayout {
                             padding: 16px;
+                            spacing: 6px;
                             alignment: start;
-                            Text { text: @tr("Ctrl+Enter runs the statement under the cursor. Ctrl+Shift+Enter runs them all."); color: Family.muted; wrap: word-wrap; min-width: 0px; }
+                            Text {
+                                text: root.conn-names.length == 0 ? @tr("Add a connection to get started.") : @tr("Run a query to see results here.");
+                                font-weight: Family.section-weight;
+                                wrap: word-wrap;
+                                min-width: 0px;
+                            }
+                            if root.conn-names.length > 0: Text {
+                                text: @tr("Ctrl+Enter runs the statement under the cursor. Ctrl+Shift+Enter runs them all.");
+                                color: Family.muted;
+                                wrap: word-wrap;
+                                min-width: 0px;
+                            }
                         }
-                        if root.running: Rectangle {
-                            background: Palette.background.with-alpha(0.7);
-                            TouchArea { }
-                            Text { text: Tr.running(); horizontal-alignment: center; vertical-alignment: center; font-weight: Family.section-weight; }
+                        result-summary := Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            height: root.result-kind == 1 ? 40px : 0px;
+                            visible: root.result-kind == 1;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 8px;
+                                padding-top: 4px;
+                                padding-bottom: 4px;
+                                spacing: 8px;
+                                Text {
+                                    text: root.result-count;
+                                    font-size: Family.caption;
+                                    font-weight: Family.section-weight;
+                                    overflow: elide;
+                                    min-width: 0px;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: root.status-right;
+                                    color: Family.muted;
+                                    font-size: Family.caption;
+                                    vertical-alignment: center;
+                                }
+                                if root.running: Text {
+                                    text: @tr("Running query… Showing previous result");
+                                    color: Family.muted;
+                                    min-width: 0px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                if root.result-source != "": Text {
+                                    text: root.result-source;
+                                    color: Family.muted;
+                                    font-size: Family.caption;
+                                    min-width: 0px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                if root.result-sql-changed: Text {
+                                    text: @tr("SQL changed since run");
+                                    color: Family.muted;
+                                    font-size: Family.caption;
+                                    min-width: 0px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                if !root.running && root.readonly-note != "": Rectangle {
+                                    min-width: 0px;
+                                    preferred-width: reason.preferred-width;
+                                    reason := Text {
+                                        text: root.readonly-note;
+                                        color: Family.muted;
+                                        font-size: Family.caption;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    Tooltip { text: @markdown("\{root.readonly-note}"); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                if root.can-show-executed-sql: Button {
+                                    text: @tr("Show executed SQL");
+                                    clicked => { root.inspect-result-sql(false); }
+                                }
+                                if root.can-refresh-rows: Rectangle {
+                                    preferred-width: refresh.preferred-width;
+                                    min-width: refresh.min-width;
+                                    height: Family.control-height;
+                                    refresh := Button {
+                                        text: @tr("Refresh rows");
+                                        enabled: !root.running && root.pending-count == 0;
+                                        accessible-description: root.pending-count > 0 ? Tr.finish-pending() : "";
+                                        clicked => { root.refresh-rows(); }
+                                    }
+                                    if root.pending-count > 0: Tooltip { text: @markdown("\{Tr.finish-pending()}"); }
+                                }
+                                Button {
+                                    text: @tr("Export CSV");
+                                    clicked => { root.export-csv(); }
+                                }
+                            }
+                        }
+                        if root.running && root.result-kind != 1: Text {
+                            x: 12px;
+                            y: parent.height - self.height - 12px;
+                            text: root.result-kind == 0 ? @tr("Running query…") : @tr("Running query… Showing previous result");
+                            color: Family.muted;
                         }
                     }
                 }
@@ -723,19 +1041,11 @@ export component Main inherits Window {
                             overflow: elide;
                             horizontal-stretch: 0;
                         }
-                        Text {
+                        if root.result-kind != 1: Text {
                             text: root.status-right;
                             color: Family.muted;
                             vertical-alignment: center;
                             font-size: Family.caption;
-                            horizontal-stretch: 0;
-                        }
-                        Text {
-                            text: root.readonly-note;
-                            color: Family.muted;
-                            vertical-alignment: center;
-                            font-size: Family.caption;
-                            overflow: elide;
                             horizontal-stretch: 0;
                         }
                         Rectangle { horizontal-stretch: 1; }
@@ -746,20 +1056,22 @@ export component Main inherits Window {
                             vertical-alignment: center;
                             horizontal-stretch: 0;
                         }
-                        if root.editable: GhostButton {
+                        if root.editable && !root.running: GhostButton {
                             text: @tr("Add row");
                             plus: true;
                             horizontal-stretch: 0;
                             clicked => { root.add-row(); }
                         }
                         if root.pending-count > 0: GhostButton {
-                            text: @tr("Discard");
+                            text: Tr.discard-label();
+                            enabled: !root.running;
                             horizontal-stretch: 0;
                             clicked => { root.discard(); }
                         }
                         if root.pending-count > 0: Button {
                             text: @tr("Apply…");
                             primary: true;
+                            enabled: !root.running;
                             horizontal-stretch: 0;
                             clicked => { root.apply-request(); }
                         }
@@ -839,14 +1151,15 @@ export component Main inherits Window {
         height: root.height;
         title: root.cell-title;
         text <=> root.cell-text;
+        read-only: root.cell-readonly;
         save => {
             root.cell-open = false;
-            root.cell-edited(root.cell-row, root.cell-col, root.cell-text);
+            if !root.cell-readonly { root.cell-edited(root.cell-row, root.cell-col, root.cell-text); }
             editor.focus-editor();
         }
         dismiss => {
             root.cell-open = false;
-            editor.focus-editor();
+            if root.cell-readonly && root.result-kind == 1 { root.grid-focus-seq += 1; } else { editor.focus-editor(); }
         }
     }
     if root.apply-open: ApplyDialog {
@@ -854,7 +1167,11 @@ export component Main inherits Window {
         height: root.height;
         sql: root.apply-sql;
         count: root.apply-count;
+        target: root.apply-target;
+        inserts: root.apply-inserts;
+        updates: root.apply-updates;
         deletes: root.apply-deletes;
+        font-family: root.font-family;
         confirm => {
             root.apply-open = false;
             root.apply-confirm();
@@ -914,6 +1231,24 @@ export component Main inherits Window {
             root.closed-tabs-open = false;
             editor.focus-editor();
         }
+    }
+    if root.open-list: ClosedTabsDialog {
+        width: root.width;
+        height: root.height;
+        open-list: true;
+        tabs: root.open-tabs;
+        reopen(i) => { root.open-list = false; root.pick-open-tab(i); editor.focus-editor(); }
+        dismiss => { root.open-list = false; editor.focus-editor(); }
+    }
+    if root.sql-preview-open: CellDialog {
+        width: root.width;
+        height: root.height;
+        title: root.sql-preview-failed ? @tr("Failed SQL") : @tr("Executed SQL");
+        text: root.sql-preview-text;
+        read-only: true;
+        preview-font: root.font-family;
+        text-height: clamp(28px + root.sql-preview-lines * 18px, 96px, 380px);
+        dismiss => { root.sql-preview-open = false; editor.focus-editor(); }
     }
     if root.rename-open: RenameDialog {
         width: root.width;

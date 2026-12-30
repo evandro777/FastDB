@@ -47,7 +47,7 @@ pub enum Event {
     Ran {
         tab: u64,
         run: u64,
-        result: Result<RunOutput, String>,
+        result: Result<RunOutput, RunFailure>,
         /// The tab's session has a transaction open now, whether the run worked or not. The session fills it in.
         in_transaction: bool,
         /// Set when a `USE` moved the session, also when a later statement failed: the tab follows it.
@@ -76,12 +76,28 @@ pub enum Event {
 pub struct RunOutput {
     /// The last result that had rows.
     pub rows: Option<RowSet>,
+    pub row_statement: Option<usize>,
     /// Rows changed by the statements that had none to show.
     pub affected: u64,
     pub statements: usize,
     pub elapsed: Duration,
     /// Set when the tab ran its own browse query: what makes the grid editable.
     pub table: Option<TableRef>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct RunFailure {
+    pub message: String,
+    pub statement: Option<usize>,
+}
+
+impl From<String> for RunFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            statement: None,
+        }
+    }
 }
 
 pub static EVENTS: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
@@ -220,29 +236,35 @@ pub fn run_script(
     browse: Option<(String, String)>,
     // Where a `USE` took the session. Not in `RunOutput`: a later statement may fail after it.
     moved: &mut Option<String>,
-) -> Result<RunOutput, String> {
+) -> Result<RunOutput, RunFailure> {
     // The caller clears `stop` before queuing the job: clearing it here would forget a Stop pressed while connecting.
     if stop.load(Ordering::SeqCst) {
-        return Err(String::new());
+        return Err(RunFailure::default());
     }
     let started = std::time::Instant::now();
     if !database.is_empty() {
         d.use_db(database)?;
     }
     let (mut rows, mut affected, mut done) = (None, 0, 0);
+    let mut row_statement = None;
     for (i, sql) in statements.iter().enumerate() {
         if stop.load(Ordering::SeqCst) {
-            return Err(String::new());
+            return Err(RunFailure::default());
         }
         match d.execute(sql, db::MAX_ROWS) {
-            Ok(db::Outcome::Rows(r)) => rows = Some(r),
+            Ok(db::Outcome::Rows(r)) => {
+                rows = Some(r);
+                row_statement = Some(i);
+            }
             Ok(db::Outcome::Affected(n)) => affected += n,
             // An interrupted statement is the answer to Stop, not an error of the statement.
-            Err(_) if stop.load(Ordering::SeqCst) => return Err(String::new()),
-            Err(e) if statements.len() > 1 => {
-                return Err(format!("{e}\n(statement {} of {})", i + 1, statements.len()));
+            Err(_) if stop.load(Ordering::SeqCst) => return Err(RunFailure::default()),
+            Err(message) => {
+                return Err(RunFailure {
+                    message,
+                    statement: Some(i),
+                });
             }
-            Err(e) => return Err(e),
         }
         if sql::first_word(sql).eq_ignore_ascii_case("use") {
             *moved = d.current_db();
@@ -282,6 +304,7 @@ pub fn run_script(
     };
     Ok(RunOutput {
         rows,
+        row_statement,
         affected,
         statements: done,
         elapsed: started.elapsed(),
@@ -380,7 +403,7 @@ mod tests {
         d
     }
 
-    fn run(d: &mut dyn Driver, sql: &[&str], browse: bool) -> Result<RunOutput, String> {
+    fn run(d: &mut dyn Driver, sql: &[&str], browse: bool) -> Result<RunOutput, RunFailure> {
         let statements: Vec<String> = sql.iter().map(|s| s.to_string()).collect();
         let browse = browse.then(|| ("main".to_string(), "person".to_string()));
         run_script(d, "main", &statements, &AtomicBool::new(false), browse, &mut None)
@@ -436,7 +459,7 @@ mod tests {
             Box::new(|d| Event::Ran {
                 tab: 1,
                 run: 1,
-                result: Err(d.err().unwrap_or("ran").to_string()),
+                result: Err(d.err().unwrap_or("ran").to_string().into()),
                 in_transaction: false,
                 database: None,
             })
@@ -446,7 +469,7 @@ mod tests {
                 result: Err(what),
                 in_transaction,
                 ..
-            } => (what, in_transaction),
+            } => (what.message, in_transaction),
             _ => panic!("not a run"),
         };
         let (mut session, mut open) = (fake(true, true), false);
@@ -508,16 +531,17 @@ mod tests {
             false,
         )
         .unwrap();
+        assert_eq!(out.row_statement, Some(1));
         assert_eq!((out.statements, out.affected, out.rows.unwrap().rows.len()), (2, 2, 3));
     }
 
     #[test]
-    fn an_error_names_its_statement_in_a_script_only() {
+    fn an_error_identifies_its_statement() {
         let mut d = open();
         let e = run(&mut *d, &["SELECT 1", "SELEC 2"], false).err().unwrap();
-        assert!(e.ends_with("(statement 2 of 2)"), "{e}");
+        assert_eq!(e.statement, Some(1));
         let e = run(&mut *d, &["SELEC 2"], false).err().unwrap();
-        assert!(!e.contains("statement"), "{e}");
+        assert_eq!(e.statement, Some(0));
     }
 
     #[test]
@@ -525,7 +549,7 @@ mod tests {
         let mut d = open();
         let delete = ["DELETE FROM person".to_string()];
         let out = run_script(&mut *d, "main", &delete, &AtomicBool::new(true), None, &mut None);
-        assert_eq!(out.err(), Some(String::new()));
+        assert_eq!(out.err(), Some(RunFailure::default()));
         let rows = run(&mut *d, &["SELECT * FROM person"], false).unwrap().rows.unwrap();
         assert_eq!(rows.rows.len(), 3);
     }
@@ -543,7 +567,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         stop.store(true, Ordering::SeqCst);
         cancel();
-        assert_eq!(job.join().unwrap().err(), Some(String::new()));
+        assert_eq!(job.join().unwrap().err(), Some(RunFailure::default()));
     }
 
     #[test]

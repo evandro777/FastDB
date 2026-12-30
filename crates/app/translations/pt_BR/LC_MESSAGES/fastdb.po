@@ -4,6 +4,138 @@ msgstr ""
 "Language: pt_BR\n"
 
 msgctxt "Tr"
+msgid "{} (transaction open)"
+msgstr "{} (transação aberta)"
+
+msgctxt "Tr"
+msgid "Query failed"
+msgstr "Falha na consulta"
+
+msgctxt "Tr"
+msgid "Statement {} of {} failed"
+msgstr "Falha no comando {} de {}"
+
+msgctxt "Main"
+msgid "List query tabs"
+msgstr "Listar abas de consulta"
+
+msgctxt "Main"
+msgid "Transaction open"
+msgstr "Transação aberta"
+
+msgctxt "Main"
+msgid "Resize editor and results"
+msgstr "Redimensionar editor e resultados"
+
+msgctxt "Main"
+msgid "Go to statement"
+msgstr "Ir para o comando"
+
+msgctxt "Main"
+msgid "Show failed SQL"
+msgstr "Mostrar SQL com falha"
+
+msgctxt "Main"
+msgid "SQL changed since run"
+msgstr "SQL alterado desde a execução"
+
+msgctxt "Main"
+msgid "Show executed SQL"
+msgstr "Mostrar SQL executado"
+
+msgctxt "Main"
+msgid "Failed SQL"
+msgstr "SQL com falha"
+
+msgctxt "Main"
+msgid "Executed SQL"
+msgstr "SQL executado"
+
+msgctxt "ClosedTabsDialog"
+msgid "Open query tabs"
+msgstr "Abas de consulta abertas"
+
+msgctxt "Grid"
+msgid "Revert cell"
+msgstr "Reverter célula"
+
+msgctxt "Grid"
+msgid "Restore row"
+msgstr "Restaurar linha"
+
+msgctxt "Tr"
+msgid "Default"
+msgstr "Padrão"
+
+msgctxt "Main"
+msgid "Filter tables"
+msgstr "Filtrar tabelas"
+
+msgctxt "Main"
+msgid "No matching tables"
+msgstr "Nenhuma tabela correspondente"
+
+msgctxt "Main"
+msgid "Run selection"
+msgstr "Executar seleção"
+
+msgctxt "Main"
+msgid "Run script"
+msgstr "Executar script"
+
+msgctxt "Main"
+msgid "Running query…"
+msgstr "Executando consulta…"
+
+msgctxt "Main"
+msgid "Running query… Showing previous result"
+msgstr "Executando consulta… Exibindo o resultado anterior"
+
+msgctxt "Grid"
+msgid "View full value"
+msgstr "Ver valor completo"
+
+msgctxt "Grid"
+msgid "Binary data"
+msgstr "Dados binários"
+
+msgctxt "Grid"
+msgid "This column cannot be edited"
+msgstr "Esta coluna não pode ser editada"
+
+msgctxt "CellDialog"
+msgid "Close"
+msgstr "Fechar"
+
+msgctxt "Tr"
+msgid "Table: {}.{}"
+msgstr "Tabela: {}.{}"
+
+msgctxt "Tr"
+msgid "Discard 1 change?"
+msgstr "Descartar 1 alteração?"
+
+msgctxt "Tr"
+msgid "Discard {} changes?"
+msgstr "Descartar {} alterações?"
+
+msgctxt "Tr"
+msgid "The result will return to the values last read from the database."
+msgstr "O resultado voltará aos valores lidos do banco de dados."
+
+msgctxt "Tr"
+msgid "Discard changes"
+msgstr "Descartar alterações"
+
+msgctxt "Main"
+msgid "Refresh rows"
+msgstr "Atualizar linhas"
+
+msgctxt "Grid"
+msgid "Default"
+msgstr "Padrão"
+
+msgctxt "Tr"
 msgid "1 row"
 msgstr "1 linha"
 
@@ -54,6 +186,18 @@ msgstr "Consulta {}"
 msgctxt "Tr"
 msgid "Query"
 msgstr "Consulta"
+
+msgctxt "Tr"
+msgid "{} (running)"
+msgstr "{} (executando)"
+
+msgctxt "Tr"
+msgid "{} (pending changes)"
+msgstr "{} (alterações pendentes)"
+
+msgctxt "Tr"
+msgid "Read-only: these results could not be matched to an editable table."
+msgstr "Somente leitura: não foi possível associar estes resultados a uma tabela editável."
 
 msgctxt "Tr"
 msgid "Stopped."
@@ -300,8 +444,28 @@ msgid "Stop"
 msgstr "Parar"
 
 msgctxt "Main"
-msgid "Export result as CSV"
-msgstr "Exportar resultado como CSV"
+msgid "Export CSV"
+msgstr "Exportar CSV"
+
+msgctxt "Main"
+msgid "Connection"
+msgstr "Conexão"
+
+msgctxt "Main"
+msgid "Database"
+msgstr "Banco de dados"
+
+msgctxt "Main"
+msgid "Add a connection to get started."
+msgstr "Adicione uma conexão para começar."
+
+msgctxt "Main"
+msgid "Run a query to see results here."
+msgstr "Execute uma consulta para ver os resultados aqui."
+
+msgctxt "Grid"
+msgid "Resize column {}"
+msgstr "Redimensionar a coluna {}"
 
 msgctxt "Main"
 msgid "Ctrl+Enter runs the statement under the cursor. Ctrl+Shift+Enter runs them all."
@@ -310,10 +474,6 @@ msgstr "Ctrl+Enter executa o comando sob o cursor. Ctrl+Shift+Enter executa todo
 msgctxt "Main"
 msgid "Add row"
 msgstr "Adicionar linha"
-
-msgctxt "Main"
-msgid "Discard"
-msgstr "Descartar"
 
 msgctxt "Main"
 msgid "Apply…"
@@ -428,8 +588,12 @@ msgid "Testing…"
 msgstr "Testando…"
 
 msgctxt "ConnectDialog"
-msgid "Test"
-msgstr "Testar"
+msgid "Test connection"
+msgstr "Testar conexão"
+
+msgctxt "ConnectDialog"
+msgid "Connection problem"
+msgstr "Problema na conexão"
 
 msgctxt "ConnectDialog"
 msgid "Cancel"
@@ -482,6 +646,30 @@ msgstr "Fechar"
 msgctxt "ApplyDialog"
 msgid "Apply 1 change?"
 msgstr "Aplicar 1 alteração?"
+
+msgctxt "ApplyDialog"
+msgid "1 update"
+msgstr "1 atualização"
+
+msgctxt "ApplyDialog"
+msgid "{} updates"
+msgstr "{} atualizações"
+
+msgctxt "ApplyDialog"
+msgid "1 deletion"
+msgstr "1 exclusão"
+
+msgctxt "ApplyDialog"
+msgid "{} deletions"
+msgstr "{} exclusões"
+
+msgctxt "ApplyDialog"
+msgid "1 insert"
+msgstr "1 inserção"
+
+msgctxt "ApplyDialog"
+msgid "{} inserts"
+msgstr "{} inserções"
 
 msgctxt "ApplyDialog"
 msgid "Apply {} changes?"

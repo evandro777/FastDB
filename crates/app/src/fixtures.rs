@@ -106,7 +106,6 @@ pub fn apply(app: &mut App, ui: &Main, mode: usize) {
             false,
             false,
         ));
-        t.status_left = tr.invoke_rows(1);
         t.status_right = tr.invoke_took_ms(3);
         return;
     }
@@ -153,7 +152,21 @@ pub fn apply(app: &mut App, ui: &Main, mode: usize) {
     t.editor.load(
         "-- Customers who ordered this month\nSELECT c.id, c.name, SUM(o.total) AS spent\nFROM customers c\nJOIN orders o ON o.customer_id = c.id\nWHERE o.created_at >= '2026-11-01'\n  AND c.country IN ('BR', 'PT')\nGROUP BY c.id, c.name\nORDER BY spent DESC\nLIMIT 50;\n\nDELETE FROM refunds WHERE id = 42;",
     );
-    t.shown = Shown::Error("Unknown column 'o.customer_id' in 'on clause'\n(statement 1 of 2)".into());
+    let buf = &t.editor.buf;
+    let ranges = fastdb_core::sql::split(buf.text(), true);
+    t.result_job = Some(Rc::new(crate::Job {
+        statements: ranges
+            .iter()
+            .map(|range| buf.text()[range.clone()].trim().into())
+            .collect(),
+        database: "shop".into(),
+        browse: None,
+        origin: Some((buf.revision(), ranges)),
+    }));
+    t.shown = Shown::Error(crate::worker::RunFailure {
+        message: "Unknown column 'o.customer_id' in 'on clause'".into(),
+        statement: Some(0),
+    });
 
     // Tab 2: the customers table, with edits waiting for Apply.
     let names = [
@@ -196,9 +209,15 @@ pub fn apply(app: &mut App, ui: &Main, mode: usize) {
     let sql = Kind::MariaDb.browse_sql("shop", "customers", 1000);
     app.add_tab(Some("f1".into()), "shop".into(), &sql, Some("customers".into()));
     let t = app.tab();
-    t.browse = Some((sql, "shop".into(), "customers".into()));
+    t.browse = Some((sql.clone(), "shop".into(), "customers".into()));
+    t.result_job = Some(Rc::new(crate::Job {
+        statements: vec![sql],
+        database: "shop".into(),
+        browse: Some(("shop".into(), "customers".into())),
+        origin: None,
+    }));
+    t.result_statement = Some(0);
     t.shown = Shown::Rows(g);
-    t.status_left = tr.invoke_rows(40);
     t.status_right = tr.invoke_took_ms(34);
 
     // Tab 3: a long name, running.
@@ -280,14 +299,32 @@ pub fn open_page(app: &mut App, ui: &Main) {
             ui.set_c_user("app".into());
             ui.set_c_test_message("Access denied for user 'app'@'10.0.0.8' (using password: YES)".into());
         }
-        Ok("cell") => {
+        Ok(page @ ("cell" | "value")) => {
+            ui.set_cell_readonly(page == "value");
             ui.set_cell_title("data".into());
             ui.set_cell_text(
                 "[{\"integrationId\":\"department-1\",\"name\":\"S\\u00e3o Paulo\"},\n {\"integrationId\":\"department-2\",\"name\":\"SAO PAULO\"}]".into(),
             );
             ui.set_cell_open(true);
         }
+        Ok("running") => {
+            if app.tab().grid().is_some() {
+                app.tab().running = true;
+                crate::refresh_tabs(app, ui);
+                crate::refresh_toolbar(app, ui);
+            }
+        }
+        Ok("error") if app.settings.connections.len() > 1 => crate::activate(app, ui, 0),
+        Ok("transaction") if app.tab().grid().is_some() => {
+            app.tab().in_transaction = true;
+            crate::refresh_tabs(app, ui);
+            crate::refresh_toolbar(app, ui);
+        }
+        Ok("tabs") => ui.set_open_list(true),
+        Ok("sql") => crate::inspect_result_sql(app, ui, false),
+        Ok("error" | "transaction") => {}
         Ok("apply") => crate::apply_request(app, ui),
+        Ok("discard") => crate::discard_request(app, ui),
         Ok("confirm") => {
             let tr = ui.global::<Tr>();
             crate::ask(
@@ -299,6 +336,7 @@ pub fn open_page(app: &mut App, ui: &Main) {
                         statements: vec!["DELETE FROM orders".into()],
                         database: "shop".into(),
                         browse: None,
+                        origin: None,
                     },
                 },
                 tr.invoke_no_where_title(),

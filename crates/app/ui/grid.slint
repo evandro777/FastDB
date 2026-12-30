@@ -4,11 +4,12 @@
 // A ListView builds only the rows in view, and Rust hands the rows over through a model that makes each one on demand.
 import { Palette, ListView, LineEdit } from "std-widgets.slint";
 import { Family } from "family.slint";
+import { Divider } from "divider.slint";
 
 // locked: a binary column, shown as text, that must not be edited. x: where the column starts in a row, gutter included
 // (Rust sums it, Slint cannot sum an array), so the keyboard can scroll a column into view.
-export struct GridColumn { name: string, width: length, right: bool, locked: bool, x: length }
-export struct GridCell { text: string, null: bool, changed: bool }
+export struct GridColumn { name: string, width: length, right: bool, locked: bool, binary: bool, x: length }
+export struct GridCell { text: string, null: bool, use-default: bool, changed: bool, can-revert: bool }
 // marker: 0 untouched, 1 added, 2 deleted, 3 has changed cells.
 export struct GridRow { cells: [GridCell], marker: int }
 
@@ -32,6 +33,16 @@ export component Grid inherits Rectangle {
     callback set-null(int, int);
     callback delete-row(int);
     callback copy-cell(int, int);
+    callback view-cell(int, int);
+    callback revert-cell(int, int);
+    callback restore-row(int);
+    in property <int> focus-seq;
+    changed focus-seq => { gridkeys.focus(); }
+    callback resize-column(int, length);
+    callback fit-column(int);
+    changed content-width => {
+        list.content-x = clamp(list.content-x, min(0px, list.width - root.content-width), 0px);
+    }
     // Rust answers true when it took the cell to the big editor window (long or multi-line text), false to edit in place.
     callback edit-start(int, int) -> bool;
 
@@ -86,8 +97,11 @@ export component Grid inherits Rectangle {
         }
     }
     function start-edit() {
-        if root.editable && root.pick-row >= 0 && root.rows[root.pick-row].marker != 2 && !root.columns[root.pick-col].locked {
+        if root.pick-row < 0 || root.pick-row >= root.rows.length { return; }
+        if root.editable && root.rows[root.pick-row].marker != 2 && !root.columns[root.pick-col].locked {
             root.begin-edit(root.pick-row, root.pick-col);
+        } else {
+            root.view-cell(root.pick-row, root.pick-col);
         }
     }
     // The grid takes the keyboard once a cell is clicked. It has no size: a FocusScope gets keys by being focused, not by
@@ -140,18 +154,17 @@ export component Grid inherits Rectangle {
         y: 0px;
         height: root.row-height + 2px;
         clip: true;
-        background: Palette.alternate-background;
+        background: Palette.foreground.with-alpha(Family.dark ? 0.08 : 0.05);
         Rectangle { y: parent.height - 1px; height: 1px; background: Family.hairline; }
         HorizontalLayout {
             x: list.content-x;
             width: max(root.content-width, root.width);
             Rectangle { width: root.gutter; }
-            for col in root.columns: Rectangle {
+            for col[c] in root.columns: Rectangle {
                 width: col.width;
-                Rectangle { x: parent.width - 1px; width: 1px; background: Family.dark ? Palette.border.with-alpha(0.6) : Family.hairline; }
                 Text {
                     x: 8px;
-                    width: parent.width - 16px;
+                    width: parent.width - (col.locked ? 30px : 16px);
                     text: col.name;
                     font-weight: Family.section-weight;
                     font-size: Family.body;
@@ -159,47 +172,72 @@ export component Grid inherits Rectangle {
                     vertical-alignment: center;
                     overflow: elide;
                 }
+                if col.locked: Rectangle {
+                    x: parent.width - 23px;
+                    width: 15px;
+                    accessible-role: text;
+                    accessible-label: col.binary ? @tr("Binary data") : @tr("This column cannot be edited");
+                    Path {
+                        width: 12px;
+                        height: 12px;
+                        viewbox-width: 12;
+                        viewbox-height: 12;
+                        commands: "M 3 5 V 3.5 A 3 3 0 0 1 9 3.5 V 5 M 2 5 H 10 V 11 H 2 Z";
+                        stroke: Family.muted;
+                        stroke-width: 1px;
+                    }
+                    Tooltip { text: @markdown("\{parent.accessible-label}"); }
+                }
+                Divider {
+                    x: parent.width - self.width;
+                    y: 0px;
+                    width: 8px;
+                    height: parent.height;
+                    label: @tr("Resize column {}", col.name);
+                    position: col.width;
+                    resize(value) => { root.resize-column(c, value); }
+                    reset => { root.fit-column(c); }
+                }
             }
+        }
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: root.gutter;
+            background: Palette.background;
+            Rectangle { background: Palette.foreground.with-alpha(Family.dark ? 0.08 : 0.05); }
+            Rectangle { x: parent.width - 1px; y: 0px; width: 1px; background: Family.hairline; }
+            TouchArea { }
         }
     }
 
     list := ListView {
         y: root.row-height + 2px;
         height: parent.height - self.y;
-        for row[i] in root.rows: Rectangle {
+        for row[i] in root.rows: line := Rectangle {
             height: root.row-height;
             width: max(root.content-width, root.width);
-            background: row.marker == 2 ? Family.danger.with-alpha(0.12)
+            property <color> row-tint: row.marker == 2 ? Family.danger.with-alpha(0.12)
                 : row.marker == 1 ? Family.success.with-alpha(0.12)
                 : mod(i, 2) == 1 ? Palette.foreground.with-alpha(0.03) : transparent;
+            property <bool> focused-row: root.pick-row == i && gridkeys.has-focus;
+            background: row-tint;
+            if focused-row: Rectangle { background: Palette.foreground.with-alpha(0.055); }
             HorizontalLayout {
-                Rectangle {
-                    width: root.gutter;
-                    Text {
-                        x: 0px;
-                        width: parent.width - 8px;
-                        text: row.marker == 1 ? "+" : row.marker == 2 ? "\u{2212}" : row.marker == 3 ? "\u{2022}" : "\{i + 1}";
-                        color: row.marker == 1 ? Family.success : row.marker == 2 ? Family.danger : row.marker == 3 ? Family.warning : Family.muted;
-                        font-size: row.marker == 0 ? Family.caption : Family.title;
-                        font-weight: row.marker == 0 ? 400 : Family.section-weight;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                    }
-                }
+                Rectangle { width: root.gutter; }
                 for cell[c] in row.cells: Rectangle {
                     width: root.columns[c].width;
                     background: root.pick-row == i && root.pick-col == c ? Palette.foreground.with-alpha(0.08) : transparent;
-                    // The picked cell is outlined while the grid has the keyboard, so arrow keys show where they are.
-                    border-width: root.pick-row == i && root.pick-col == c && gridkeys.has-focus ? 2px : 0px;
-                    border-color: Palette.accent-background;
+                    border-width: root.pick-row == i && root.pick-col == c ? (gridkeys.has-focus ? 2px : 1px) : 0px;
+                    border-color: gridkeys.has-focus ? Palette.accent-background : Palette.foreground.with-alpha(0.35);
                     // x and y are explicit: a child with none is centered in its parent.
                     if cell.changed: Rectangle { x: 0px; y: 0px; width: 3px; background: Family.warning; }
                     Text {
                         x: 8px;
                         width: parent.width - 16px;
-                        text: cell.null ? "NULL" : cell.text;
-                        color: cell.null ? Family.muted : Palette.foreground;
-                        font-italic: cell.null;
+                        text: cell.use-default ? @tr("Default") : cell.null ? "NULL" : cell.text;
+                        color: cell.null || cell.use-default ? Family.muted : Palette.foreground;
+                        font-italic: cell.null || cell.use-default;
                         font-size: Family.body;
                         horizontal-alignment: root.columns[c].right ? right : left;
                         vertical-alignment: center;
@@ -216,6 +254,8 @@ export component Grid inherits Rectangle {
                         double-clicked => {
                             if root.editable && row.marker != 2 && !root.columns[c].locked {
                                 root.begin-edit(i, c);
+                            } else {
+                                root.view-cell(i, c);
                             }
                         }
                     }
@@ -227,6 +267,7 @@ export component Grid inherits Rectangle {
                             }
                         }
                         Menu {
+                            MenuItem { title: @tr("View full value"); activated => { root.view-cell(i, c); } }
                             MenuItem { title: @tr("Copy value"); activated => { root.copy-cell(i, c); } }
                             MenuItem {
                                 title: @tr("Edit");
@@ -238,15 +279,23 @@ export component Grid inherits Rectangle {
                                 enabled: root.editable && row.marker != 2 && !root.columns[c].locked;
                                 activated => { root.set-null(i, c); }
                             }
+                            if root.editable && row.marker != 2 && cell.can-revert: MenuItem {
+                                title: @tr("Revert cell");
+                                activated => { root.revert-cell(i, c); }
+                            }
                             MenuSeparator { }
                             MenuItem {
                                 title: @tr("Delete row");
                                 enabled: root.editable && row.marker != 2;
                                 activated => { root.delete-row(i); }
                             }
+                            if root.editable && row.marker == 2: MenuItem {
+                                title: @tr("Restore row");
+                                activated => { root.restore-row(i); }
+                            }
                         }
                     }
-                    if root.edit-row == i && root.edit-col == c && root.edit-key == root.grid-key: editor := LineEdit {
+                    if root.editable && root.edit-row == i && root.edit-col == c && root.edit-key == root.grid-key: editor := LineEdit {
                         width: parent.width;
                         height: parent.height;
                         text: root.edit-touched ? root.edit-text : cell.null ? "" : cell.text;
@@ -289,6 +338,36 @@ export component Grid inherits Rectangle {
                 width: parent.width - root.gutter;
                 height: 1px;
                 background: Family.danger.with-alpha(0.7);
+            }
+            // Cancel the list's horizontal scroll for the gutter while keeping its row virtualization.
+            Rectangle {
+                x: -list.content-x;
+                y: 0px;
+                width: root.gutter;
+                background: Palette.background;
+                Rectangle { background: line.row-tint; }
+                if line.focused-row: Rectangle { background: Palette.foreground.with-alpha(0.055); }
+                Text {
+                    x: 2px;
+                    width: 12px;
+                    text: row.marker == 1 ? "+" : row.marker == 2 ? "\u{2212}" : row.marker == 3 ? "\u{2022}" : "";
+                    color: row.marker == 1 ? Family.success : row.marker == 2 ? Family.danger : Family.warning;
+                    font-size: Family.body;
+                    font-weight: Family.section-weight;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                Text {
+                    x: 14px;
+                    width: parent.width - 20px;
+                    text: "\{i + 1}";
+                    color: Family.muted;
+                    font-size: Family.caption;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+                Rectangle { x: parent.width - 1px; y: 0px; width: 1px; background: Family.hairline; }
+                TouchArea { }
             }
         }
     }

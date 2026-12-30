@@ -61,7 +61,7 @@ export component Tree inherits Rectangle {
                         height: 16px;
                     }
                 }
-                Text {
+                name := Text {
                     text: row.label;
                     color: row.error ? Family.danger : row.kind == 3 ? Family.muted : Palette.foreground;
                     font-size: row.kind == 3 ? Family.caption : Family.body;
@@ -92,6 +92,7 @@ export component Tree inherits Rectangle {
                     if row.kind == 2: MenuItem { title: @tr("New query"); activated => { root.action(i, 4); } }
                 }
             }
+            if name.preferred-width > name.width: Tooltip { text: @markdown("\{row.label}"); }
         }
     }
 }

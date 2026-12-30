@@ -4,17 +4,17 @@ use super::*;
 
 /// What Run sends: a selection (a routine body unsplit), else every statement, else the one under the caret.
 /// `None`: it reaches a routine body, which only a selection of it alone can run (see `sql::first_body`).
-pub(super) fn chosen_statements(
+fn chosen_ranges(
     text: &str,
     selection: Option<std::ops::Range<usize>>,
     caret: usize,
     all: bool,
     esc: bool,
-) -> Option<Vec<String>> {
-    let (part, one) = match selection {
-        Some(sel) if sql::is_routine(&text[sel.clone()]) => return Some(vec![text[sel].trim().to_string()]),
-        Some(sel) => (&text[sel], false),
-        None => (text, !all),
+) -> Option<Vec<std::ops::Range<usize>>> {
+    let (part, one, offset) = match selection {
+        Some(sel) if sql::is_routine(&text[sel.clone()]) => return Some(Vec::from([sel])),
+        Some(sel) => (&text[sel.clone()], false, sel.start),
+        None => (text, !all, 0),
     };
     let ranges: Vec<_> = if one {
         sql::at(part, caret, esc).into_iter().collect()
@@ -26,10 +26,34 @@ pub(super) fn chosen_statements(
     if body.is_some_and(|b| ranges.iter().any(|r| r.start >= b)) {
         return None;
     }
-    Some(ranges.into_iter().map(|r| part[r].trim().to_string()).collect())
+    Some(ranges.into_iter().map(|r| r.start + offset..r.end + offset).collect())
+}
+
+#[cfg(test)]
+pub(super) fn chosen_statements(
+    text: &str,
+    selection: Option<std::ops::Range<usize>>,
+    caret: usize,
+    all: bool,
+    esc: bool,
+) -> Option<Vec<String>> {
+    Some(
+        chosen_ranges(text, selection, caret, all, esc)?
+            .into_iter()
+            .map(|r| text[r].trim().to_owned())
+            .collect(),
+    )
 }
 
 pub(super) fn run(app: &mut App, ui: &Main, all: bool) {
+    run_query(app, ui, all, true);
+}
+
+pub(super) fn run_script(app: &mut App, ui: &Main) {
+    run_query(app, ui, true, false);
+}
+
+fn run_query(app: &mut App, ui: &Main, all: bool, use_selection: bool) {
     if app.tabs[app.active].running {
         return;
     }
@@ -43,16 +67,18 @@ pub(super) fn run(app: &mut App, ui: &Main, all: bool) {
         .and_then(|id| app.cfg(id))
         .is_none_or(|c| c.kind.backslash_escapes());
     let buf = &tab.editor.buf;
-    let Some(statements) = chosen_statements(buf.text(), buf.selection(), buf.cursor(), all, esc) else {
+    let selection = if use_selection { buf.selection() } else { None };
+    let Some(ranges) = chosen_ranges(buf.text(), selection, buf.cursor(), all, esc) else {
         app.tab().status_left = ui.global::<Tr>().invoke_select_routine();
         refresh_result(app, ui);
         return;
     };
-    if statements.is_empty() {
+    if ranges.is_empty() {
         app.tab().status_left = ui.global::<Tr>().invoke_nothing_to_run();
         refresh_result(app, ui);
         return;
     }
+    let statements: Vec<_> = ranges.iter().map(|r| buf.text()[r.clone()].trim().to_owned()).collect();
     let browse = tab
         .browse
         .as_ref()
@@ -62,6 +88,7 @@ pub(super) fn run(app: &mut App, ui: &Main, all: bool) {
         statements,
         database: tab.db.clone(),
         browse,
+        origin: Some((buf.revision(), ranges)),
     };
     let asked = params_to_ask(&job.statements, esc, &app.bind_values);
     // A run `submit` would refuse anyway does not ask for values first. A `:name` left in the SQL only fails on the
@@ -169,7 +196,7 @@ pub(super) fn submit(app: &mut App, ui: &Main, tab_index: usize, job: Job) {
     };
     let password = app.typed_passwords.get(&cfg.id).cloned();
     let tab = &mut app.tabs[tab_index];
-    tab.last = Some(job.clone());
+    tab.last = Some(Rc::new(job.clone()));
     tab.run += 1;
     tab.running = true;
     let (id, run_no) = (tab.id, tab.run);
@@ -181,11 +208,12 @@ pub(super) fn submit(app: &mut App, ui: &Main, tab_index: usize, job: Job) {
         statements,
         database,
         browse,
+        ..
     } = job;
     session.submit(move |d| {
         let mut moved = None;
         let result = d
-            .map_err(str::to_string)
+            .map_err(|e| worker::RunFailure::from(e.to_owned()))
             .and_then(|d| worker::run_script(d, &database, &statements, &stop, browse, &mut moved));
         Event::Ran {
             tab: id,
@@ -237,7 +265,7 @@ pub(super) fn ran(
     ui: &Main,
     tab_id: u64,
     run_no: u64,
-    result: Result<worker::RunOutput, String>,
+    result: Result<worker::RunOutput, worker::RunFailure>,
     in_transaction: bool,
     database: Option<String>,
 ) {
@@ -272,6 +300,8 @@ pub(super) fn ran(
         return;
     }
     tab.running = false;
+    tab.result_job = tab.last.clone();
+    tab.result_statement = None;
     // Saving the connection drops the session while it runs: its transaction went with it.
     tab.in_transaction = in_transaction && tab.session.is_some();
     if let Some(db) = database {
@@ -281,10 +311,9 @@ pub(super) fn ran(
         Ok(out) => {
             let (left, right) = status(ui, &out);
             if let Some(set) = out.rows {
-                let n = set.rows.len() as i32;
-                let cut = set.truncated;
+                tab.result_statement = out.row_statement;
                 let grid = GridModel::new(RowsData::new(set, out.table, kind));
-                tab.status_left = if cut { tr.invoke_cut(n) } else { tr.invoke_rows(n) };
+                tab.status_left = SharedString::default();
                 tab.status_right = right;
                 tab.shown = Shown::Rows(Rc::new(grid));
             } else {
@@ -294,14 +323,16 @@ pub(super) fn ran(
             }
         }
         // Stop leaves an empty message: nothing failed.
-        Err(e) if e.is_empty() => {
+        Err(e) if e.message.is_empty() => {
             // The old result is replaced: it belongs to a statement that is no longer the one on screen.
             tab.shown = Shown::Message(tr.invoke_stopped().into());
             tab.status_left = SharedString::default();
             tab.status_right = SharedString::default();
         }
-        Err(e) => {
-            let e = if e == db::LOST { tr.invoke_lost().into() } else { e };
+        Err(mut e) => {
+            if e.message == db::LOST {
+                e.message = tr.invoke_lost().into();
+            }
             tab.shown = Shown::Error(e);
             tab.status_left = SharedString::default();
             tab.status_right = SharedString::default();

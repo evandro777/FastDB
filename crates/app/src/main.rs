@@ -37,15 +37,12 @@ use tree::{
 use worker::{EVENTS, Event, Session};
 
 const MULTI_CLICK: Duration = Duration::from_millis(400);
-/// Tab titles stay short: a long name is cut in the middle.
-const TAB_CHARS: usize = 14;
-
 /// What a tab shows below its editor.
 enum Shown {
     Nothing,
     Rows(Rc<GridModel>),
     Message(String),
-    Error(String),
+    Error(worker::RunFailure),
 }
 
 struct QueryTab {
@@ -54,6 +51,7 @@ struct QueryTab {
     /// A custom title (including table browses); tabs without one are "Query N".
     title: Option<String>,
     editor: Editor,
+    statement_ranges: StatementRanges,
     scroll: f32,
     /// The connection id this tab runs on.
     conn: Option<String>,
@@ -72,7 +70,16 @@ struct QueryTab {
     /// be edited.
     browse: Option<(String, String, String)>,
     /// What produced the result on screen: the reload after Apply sends exactly this, never the editor's text of now.
-    last: Option<Job>,
+    last: Option<Rc<Job>>,
+    result_job: Option<Rc<Job>>,
+    result_statement: Option<usize>,
+}
+
+#[derive(Default)]
+struct StatementRanges {
+    key: Option<(u64, bool)>,
+    ranges: Vec<std::ops::Range<usize>>,
+    routine: Option<usize>,
 }
 
 /// Each bind parameter asked for, with its value.
@@ -85,6 +92,7 @@ struct Job {
     database: String,
     /// (database, table) of a table browse.
     browse: Option<(String, String)>,
+    origin: Option<(u64, Vec<std::ops::Range<usize>>)>,
 }
 
 impl QueryTab {
@@ -150,6 +158,10 @@ enum Node {
 enum Confirm {
     DeleteConnection(String),
     CloseTab(u64),
+    DiscardChanges {
+        tab: u64,
+        grid: i32,
+    },
     RunWithoutWhere {
         tab: u64,
         job: Job,
@@ -204,6 +216,7 @@ struct App {
     schema_generation: u64,
     /// What the find bar (Ctrl+F) is looking for.
     find: String,
+    table_filter: String,
     /// A run waiting for its `:name` values: the tab, the job as typed, and each name with its value.
     binding: Option<(u64, Job, Values)>,
     /// Which connection test the dialog is waiting for.
@@ -214,19 +227,6 @@ struct App {
 
 fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(items))
-}
-
-fn shorten(name: &str) -> String {
-    let chars: Vec<char> = name.chars().collect();
-    if chars.len() <= TAB_CHARS {
-        return name.to_string();
-    }
-    let (head, tail) = (TAB_CHARS - 6, 5);
-    format!(
-        "{}…{}",
-        chars[..head].iter().collect::<String>(),
-        chars[chars.len() - tail..].iter().collect::<String>()
-    )
 }
 
 impl App {
@@ -266,6 +266,7 @@ impl App {
             completion_dismissed: false,
             schema_generation: 0,
             find: String::new(),
+            table_filter: String::new(),
             binding: None,
             test_run: 0,
             bind_values: Default::default(),
@@ -355,7 +356,7 @@ impl App {
     /// What to send after an Apply: the query that made the grid (always a single SELECT), never the editor's text.
     fn reload_job(&self, tab_id: u64) -> Option<(usize, Job)> {
         let i = self.tabs.iter().position(|t| t.id == tab_id)?;
-        Some((i, self.tabs[i].last.clone()?))
+        Some((i, self.tabs[i].last.as_deref()?.clone()))
     }
 
     /// Stops what is running on the tabs of a connection that is about to lose its sessions.
@@ -395,6 +396,7 @@ impl App {
             number,
             title,
             editor,
+            statement_ranges: StatementRanges::default(),
             scroll: 0.0,
             conn,
             db,
@@ -407,6 +409,8 @@ impl App {
             status_right: SharedString::default(),
             browse: None,
             last: None,
+            result_job: None,
+            result_statement: None,
         });
         self.next_tab_id += 1;
         self.active = self.tabs.len() - 1;
@@ -529,9 +533,36 @@ fn show_editor(ui: &Main, editor: &mut Editor) {
 
 fn refresh_editor(app: &mut App, ui: &Main) {
     let cols = app.cols.max(1);
+    let esc = app.tabs[app.active]
+        .conn
+        .as_ref()
+        .and_then(|id| app.cfg(id))
+        .is_none_or(|cfg| cfg.kind.backslash_escapes());
     let tab = app.tab();
     tab.editor.set_cols(cols);
     show_editor(ui, &mut tab.editor);
+    let buf = &tab.editor.buf;
+    let cache = &mut tab.statement_ranges;
+    let key = (buf.revision(), esc);
+    if cache.key != Some(key) {
+        cache.key = Some(key);
+        cache.ranges = sql::split(buf.text(), esc);
+        cache.routine = sql::first_body(buf.text(), esc);
+    }
+    let first = ui.get_first_row().max(0) as usize;
+    let count = ui.get_visible_rows().max(0) as usize;
+    let marks = if buf.selection().is_none() {
+        sql::at_in(buf.text(), buf.cursor(), &cache.ranges)
+            .filter(|range| cache.routine.is_none_or(|body| range.start < body))
+            .into_iter()
+            .flat_map(|range| tab.editor.rects(range, first.saturating_sub(3), first + count + 3))
+            .map(|rect| rect.row as i32)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    ui.set_statement_rows(model(marks));
+    refresh_result_context(app, ui);
     ui.set_completions(model(app.completion.iter().map(|s| s.name.as_str().into()).collect()));
     ui.set_completion_kinds(model(
         app.completion
@@ -549,20 +580,55 @@ fn refresh_editor(app: &mut App, ui: &Main) {
 fn refresh_tabs(app: &App, ui: &Main) {
     let tr = ui.global::<Tr>();
     let visible = app.visible();
-    let tabs = visible
+    let mut x = 0.0;
+    let tabs: Vec<TabInfo> = visible
         .iter()
         .map(|&i| &app.tabs[i])
-        .map(|t| TabInfo {
-            title: t
+        .map(|t| {
+            let title: SharedString = t
                 .title
                 .as_deref()
-                .map_or_else(|| tr.invoke_query_title(t.number as i32), |n| shorten(n).into()),
-            busy: t.running,
-            pending: t.pending() > 0,
+                .map_or_else(|| tr.invoke_query_title(t.number as i32), SharedString::from);
+            let pending = t.pending() > 0;
+            let mut label = title.clone();
+            if t.running {
+                label = tr.invoke_tab_running(label);
+            }
+            if pending {
+                label = tr.invoke_tab_pending(label);
+            }
+            if t.in_transaction {
+                label = tr.invoke_tab_transaction(label);
+            }
+            // Reserve space for the indicators so a status change does not move the close button.
+            let width = (title.chars().take(24).count() as f32 * 8.0 + 78.0).clamp(110.0, 252.0);
+            let tab = TabInfo {
+                title,
+                label,
+                x,
+                width,
+                busy: t.running,
+                pending,
+                transaction: t.in_transaction,
+            };
+            x += width;
+            tab
         })
         .collect();
+    let open = tabs
+        .iter()
+        .enumerate()
+        .map(|(i, tab): (usize, &TabInfo)| ClosedTabInfo {
+            history_index: i as i32,
+            title: tab.label.clone(),
+            connection: SharedString::default(),
+            database: SharedString::default(),
+        })
+        .collect();
+    ui.set_open_tabs(model(open));
     ui.set_tabs(model(tabs));
     ui.set_active_tab(visible.iter().position(|&i| i == app.active).unwrap_or(0) as i32);
+    ui.invoke_reveal_active_tab();
     let closed = app
         .closed
         .iter()
@@ -629,6 +695,8 @@ fn refresh_toolbar(app: &App, ui: &Main) {
     ui.set_db_index(dbs.iter().position(|d| *d == tab.db).unwrap_or(0) as i32);
     ui.set_db_names(model(dbs.into_iter().map(SharedString::from).collect()));
     ui.set_running(tab.running);
+    ui.set_transaction_open(tab.in_transaction);
+    ui.set_can_refresh_rows(tab.browse.is_some());
 }
 
 fn refresh_result(app: &App, ui: &Main) {
@@ -645,22 +713,32 @@ fn refresh_result(app: &App, ui: &Main) {
             ui.set_rows(model(Vec::new()));
         }
         Shown::Rows(g) => {
+            let tr = ui.global::<Tr>();
+            let returned = g.data.rows.len() as i32;
+            ui.set_result_count(if g.data.truncated {
+                tr.invoke_cut(returned)
+            } else {
+                tr.invoke_rows(returned)
+            });
             ui.set_result_kind(1);
             ui.set_columns(g.data.grid_columns());
             ui.set_rows(ModelRc::from(g.clone()));
             ui.set_grid_width(g.data.content_width());
             ui.set_editable(g.editable());
             ui.set_pending_count(g.pending() as i32);
-            if let Some(t) = g.data.table.as_ref().filter(|_| !g.editable()) {
-                let tr = ui.global::<Tr>();
-                ui.set_readonly_note(if t.no_transaction {
-                    tr.invoke_no_transaction()
-                } else if t.key_hidden {
-                    tr.invoke_key_hidden()
-                } else if t.untyped_key {
-                    tr.invoke_untyped_key()
+            if !g.editable() {
+                ui.set_readonly_note(if let Some(t) = &g.data.table {
+                    if t.no_transaction {
+                        tr.invoke_no_transaction()
+                    } else if t.key_hidden {
+                        tr.invoke_key_hidden()
+                    } else if t.untyped_key {
+                        tr.invoke_untyped_key()
+                    } else {
+                        tr.invoke_no_key()
+                    }
                 } else {
-                    tr.invoke_no_key()
+                    tr.invoke_query_readonly()
                 });
             }
         }
@@ -670,8 +748,77 @@ fn refresh_result(app: &App, ui: &Main) {
         }
         Shown::Error(e) => {
             ui.set_result_kind(3);
-            ui.set_error(e.into());
+            ui.set_error(e.message.as_str().into());
         }
+    }
+    refresh_result_context(app, ui);
+}
+
+fn error_range(tab: &QueryTab, index: usize) -> Option<std::ops::Range<usize>> {
+    let (revision, ranges) = tab.result_job.as_ref()?.origin.as_ref()?;
+    if *revision != tab.editor.buf.revision() {
+        return None;
+    }
+    ranges.get(index).cloned()
+}
+
+fn refresh_result_context(app: &App, ui: &Main) {
+    let tab = &app.tabs[app.active];
+    let tr = ui.global::<Tr>();
+    let job = tab.result_job.as_ref();
+    let statement_count = job.map_or(0, |job| job.statements.len());
+    let failed = match &tab.shown {
+        Shown::Error(error) => error.statement.filter(|&index| index < statement_count),
+        _ => None,
+    };
+    ui.set_error_heading(match failed {
+        Some(index) if statement_count > 1 => tr.invoke_statement_failed(index as i32 + 1, statement_count as i32),
+        _ => tr.invoke_query_failed(),
+    });
+    ui.set_can_open_failed_sql(failed.is_some());
+    ui.set_can_go_to_error(failed.is_some_and(|index| error_range(tab, index).is_some()));
+    ui.set_can_show_executed_sql(tab.result_statement.is_some_and(|index| index < statement_count));
+    ui.set_result_source(
+        job.and_then(|job| job.browse.as_ref())
+            .map_or_else(SharedString::default, |(database, table)| {
+                tr.invoke_apply_target(database.as_str().into(), table.as_str().into())
+            }),
+    );
+    ui.set_result_sql_changed(job.is_some_and(|job| {
+        if let Some((revision, _)) = &job.origin {
+            *revision != tab.editor.buf.revision()
+        } else {
+            job.browse.is_some() && job.statements.first().is_some_and(|sql| sql != tab.editor.buf.text())
+        }
+    }));
+}
+
+fn inspect_result_sql(app: &mut App, ui: &Main, failed: bool) {
+    commit_typing(app, ui);
+    let tab = app.tab();
+    let index = if failed {
+        match &tab.shown {
+            Shown::Error(error) => error.statement,
+            _ => None,
+        }
+    } else {
+        tab.result_statement
+    };
+    let Some(index) = index else { return };
+    if failed && let Some(range) = error_range(tab, index) {
+        tab.editor.buf.set_cursor(range.end, false);
+        tab.editor.buf.set_cursor(range.start, true);
+        refresh_editor(app, ui);
+        ui.invoke_reveal();
+        ui.invoke_focus_editor();
+        return;
+    }
+    if let Some(sql) = tab.result_job.as_ref().and_then(|job| job.statements.get(index)) {
+        ui.set_sql_preview_text(sql.as_str().into());
+        let lines: usize = sql.lines().map(|line| line.chars().count().div_ceil(85).max(1)).sum();
+        ui.set_sql_preview_lines(lines.min(20) as i32);
+        ui.set_sql_preview_failed(failed);
+        ui.set_sql_preview_open(true);
     }
 }
 
@@ -1009,6 +1156,9 @@ fn apply_request(app: &mut App, ui: &Main) {
     let Some(g) = app.editable_grid() else { return };
     let Some(table) = &g.data.table else { return };
     let list = g.edit_list();
+    if list.is_empty() {
+        return;
+    }
     let stmts = match edits::build(g.data.kind, table, &list) {
         Ok(s) => s,
         Err(why) => {
@@ -1030,9 +1180,46 @@ fn apply_request(app: &mut App, ui: &Main) {
         .collect();
     ui.set_apply_sql(preview.join("\n").into());
     ui.set_apply_count(g.pending() as i32);
-    ui.set_apply_deletes(list.iter().any(|e| matches!(e, edits::RowEdit::Delete { .. })));
+    let (mut inserts, mut updates, mut deletes) = (0, 0, 0);
+    for edit in &list {
+        match edit {
+            edits::RowEdit::Insert(_) => inserts += 1,
+            edits::RowEdit::Update { .. } => updates += 1,
+            edits::RowEdit::Delete { .. } => deletes += 1,
+        }
+    }
+    let tr = ui.global::<Tr>();
+    ui.set_apply_target(tr.invoke_apply_target(
+        g.data.kind.quote(&table.db).into(),
+        g.data.kind.quote(&table.table).into(),
+    ));
+    ui.set_apply_inserts(inserts);
+    ui.set_apply_updates(updates);
+    ui.set_apply_deletes(deletes);
     app.to_apply = Some(stmts);
     ui.set_apply_open(true);
+}
+
+fn discard_request(app: &mut App, ui: &Main) {
+    commit_typing(app, ui);
+    let Some(grid) = app.editable_grid() else { return };
+    let count = grid.pending() as i32;
+    if count == 0 {
+        return;
+    }
+    let tr = ui.global::<Tr>();
+    let tab = app.tabs[app.active].id;
+    ask(
+        app,
+        ui,
+        Confirm::DiscardChanges {
+            tab,
+            grid: grid.serial(),
+        },
+        tr.invoke_discard_title(count),
+        tr.invoke_discard_body(),
+        tr.invoke_discard_label(),
+    );
 }
 
 fn apply_confirm(app: &mut App, ui: &Main) {
@@ -1174,6 +1361,9 @@ fn handle_event(app: &mut App, ui: &Main, event: Event) {
             }
             if single {
                 load_tables(app, ui, ci, 0);
+            }
+            if app.side.as_deref() == Some(&conn) {
+                tree::load_filter_tables(app);
             }
             // A tab that was waiting for the list gets its database now.
             let db = app.default_db(&conn);
@@ -1461,10 +1651,51 @@ fn main() {
         }
     });
     on!(ui, app, on_run, |a, ui, all| run(&mut a, &ui, all));
+    on!(ui, app, on_run_script, |a, ui| running::run_script(&mut a, &ui));
+    on!(ui, app, on_inspect_result_sql, |a, ui, failed| inspect_result_sql(
+        &mut a, &ui, failed
+    ));
+    on!(ui, app, on_revert_cell, |a, ui, row, col| {
+        commit_typing(&mut a, &ui);
+        if let Some(grid) = a.editable_grid() {
+            grid.revert_cell(row as usize, col as usize);
+            edits_changed(&mut a, &ui);
+        }
+    });
+    on!(ui, app, on_restore_row, |a, ui, row| {
+        commit_typing(&mut a, &ui);
+        if let Some(grid) = a.editable_grid() {
+            grid.restore_row(row as usize);
+            edits_changed(&mut a, &ui);
+        }
+    });
+    on!(ui, app, on_pick_open_tab, |a, ui, i| {
+        if let Some(index) = a.visible().get(i as usize).copied() {
+            activate(&mut a, &ui, index);
+        }
+    });
     on!(ui, app, on_stop, |a, ui| stop(&mut a, &ui));
     on!(ui, app, on_export_csv, |a, ui| export_csv(&mut a, &ui));
+    on!(ui, app, on_refresh_rows, |a, ui| tree::refresh_rows(&mut a, &ui));
+    on!(ui, app, on_resize_column, |a, ui, column, width| {
+        if let Some(grid) = grid_of(&mut a) {
+            grid.resize_column(column as usize, width);
+            ui.set_grid_width(grid.data.content_width());
+        }
+    });
+    on!(ui, app, on_fit_column, |a, ui, column| {
+        if let Some(grid) = grid_of(&mut a) {
+            grid.fit_column(column as usize);
+            ui.set_grid_width(grid.data.content_width());
+        }
+    });
 
     // The tree.
+    on!(ui, app, on_table_filter_edited, |a, ui, term| {
+        a.table_filter = term.trim().to_lowercase();
+        tree::load_filter_tables(&mut a);
+        refresh_tree(&mut a, &ui);
+    });
     on!(ui, app, on_tree_clicked, |a, ui, i| tree_clicked(
         &mut a, &ui, i as usize
     ));
@@ -1516,11 +1747,33 @@ fn main() {
         }
         let name = a.tab().grid().and_then(|g| g.data.columns.get(c as usize).cloned());
         ui.set_cell_title(name.unwrap_or_default().into());
+        ui.set_cell_readonly(false);
         ui.set_cell_text(text.into());
         ui.set_cell_row(r);
         ui.set_cell_col(c);
         ui.set_cell_open(true);
         true
+    });
+    on!(ui, app, on_view_cell, |a, ui, r, c| {
+        commit_typing(&mut a, &ui);
+        let Some(grid) = grid_of(&mut a) else { return };
+        let (row, col) = (r as usize, c as usize);
+        let Some(name) = grid.data.columns.get(col) else { return };
+        let Some(value) = grid.cell(row, col) else { return };
+        let text = value.map_or_else(
+            || {
+                if grid.uses_default(row, col) {
+                    ui.global::<Tr>().invoke_default_value()
+                } else {
+                    "NULL".into()
+                }
+            },
+            SharedString::from,
+        );
+        ui.set_cell_title(name.into());
+        ui.set_cell_text(text);
+        ui.set_cell_readonly(true);
+        ui.set_cell_open(true);
     });
     on!(ui, app, on_cell_edited, |a, ui, r, c, text| {
         if let Some(g) = a.editable_grid() {
@@ -1569,17 +1822,7 @@ fn main() {
         }
         edits_changed(&mut a, &ui);
     });
-    on!(ui, app, on_discard, |a, ui| {
-        a.typing = None;
-        if let Some(g) = a.editable_grid() {
-            g.discard();
-            // Closes an open cell editor, which would otherwise hand the discarded value back when it loses focus.
-            g.renumber();
-            ui.set_grid_key(g.serial());
-            ui.invoke_focus_editor();
-        }
-        edits_changed(&mut a, &ui);
-    });
+    on!(ui, app, on_discard, |a, ui| discard_request(&mut a, &ui));
     on!(ui, app, on_apply_request, |a, ui| apply_request(&mut a, &ui));
     on!(ui, app, on_apply_confirm, |a, ui| apply_confirm(&mut a, &ui));
 
@@ -1595,6 +1838,15 @@ fn main() {
                     remove_tab(&mut a, &ui, i);
                 }
             }
+            Some(Confirm::DiscardChanges { tab, grid }) if a.tabs[a.active].id == tab => {
+                if let Some(g) = a.editable_grid().filter(|g| g.serial() == grid) {
+                    g.discard();
+                    g.renumber();
+                    ui.set_grid_key(g.serial());
+                    edits_changed(&mut a, &ui);
+                }
+            }
+            Some(Confirm::DiscardChanges { .. }) => {}
             Some(Confirm::RunWithoutWhere { tab, job }) => {
                 if let Some(i) = a.tabs.iter().position(|t| t.id == tab) {
                     submit(&mut a, &ui, i, job);
@@ -1993,8 +2245,8 @@ mod tests {
         let conns = [conn("a"), conn("b")];
         let mut nodes = HashMap::new();
         // Nothing is shown without a connection picked, or before its databases are known.
-        assert!(flatten(&conns, &nodes, None, None, "…", "none").0.is_empty());
-        assert!(flatten(&conns, &nodes, Some("a"), None, "…", "none").0.is_empty());
+        assert!(flatten(&conns, &nodes, None, None, "…", "none", "").0.is_empty());
+        assert!(flatten(&conns, &nodes, Some("a"), None, "…", "none", "").0.is_empty());
         for id in ["a", "b"] {
             nodes.insert(
                 id.to_string(),
@@ -2010,15 +2262,21 @@ mod tests {
                 },
             );
         }
-        let (rows, refs) = flatten(&conns, &nodes, Some("a"), Some(Node::Table(0, 0, 1)), "…", "none");
+        let (rows, refs) = flatten(&conns, &nodes, Some("a"), Some(Node::Table(0, 0, 1)), "…", "none", "");
         let labels: Vec<String> = rows.iter().map(|r| r.label.to_string()).collect();
         assert_eq!(labels, ["a-shop", "users", "orders"]);
         assert_eq!((rows[0].depth, rows[1].depth), (0, 1));
         assert_eq!(refs[2], Node::Table(0, 0, 1));
         assert!(rows[2].selected && !rows[1].selected);
         // The other connection's databases are not in the list, and its index is the one the nodes carry.
-        let (_, refs) = flatten(&conns, &nodes, Some("b"), None, "…", "none");
+        let (_, refs) = flatten(&conns, &nodes, Some("b"), None, "…", "none", "");
         assert_eq!(refs[0], Node::Db(1, 0));
+
+        nodes.get_mut("a").unwrap().dbs[0].expanded = false;
+        let (rows, refs) = flatten(&conns, &nodes, Some("a"), None, "…", "none", "ord");
+        assert_eq!(refs, [Node::Db(0, 0), Node::Table(0, 0, 1)]);
+        assert!(rows[0].expanded && rows[1].label == "orders");
+        assert!(!nodes["a"].dbs[0].expanded);
     }
 
     #[test]
@@ -2037,10 +2295,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (rows, _) = flatten(&conns, &nodes, Some("a"), None, "…", "none");
+        let (rows, _) = flatten(&conns, &nodes, Some("a"), None, "…", "none", "");
         assert_eq!(rows[1].label, "none");
         nodes.get_mut("a").unwrap().error = Some("refused".into());
-        let (rows, _) = flatten(&conns, &nodes, Some("a"), None, "…", "none");
+        let (rows, _) = flatten(&conns, &nodes, Some("a"), None, "…", "none", "");
         assert!(rows[0].error && rows[0].label == "refused");
     }
 
@@ -2205,9 +2463,10 @@ mod tests {
             statements: vec!["SELECT * FROM t".into()],
             database: "main".into(),
             browse: None,
+            origin: None,
         };
         let id = app.tabs[0].id;
-        app.tabs[0].last = Some(job.clone());
+        app.tabs[0].last = Some(Rc::new(job.clone()));
         app.tabs[0].editor.insert("DELETE FROM t");
         assert_eq!(app.reload_job(id), Some((0, job)));
         let set = db::RowSet {
@@ -2280,6 +2539,53 @@ mod tests {
         // Fails when this thread already has it, which is fine.
         let _ = slint::platform::set_platform(Box::new(Headless));
         Main::new().unwrap()
+    }
+
+    #[test]
+    fn run_script_includes_unselected_statements_and_still_asks_about_a_delete() {
+        let ui = window();
+        let mut app = App::new(Settings::default(), ui.as_weak(), true);
+        let editor = &mut app.tab().editor;
+        editor.load("SELECT 1;\nDELETE FROM t");
+        editor.buf.select(0..8);
+        running::run_script(&mut app, &ui);
+        let Some(Confirm::RunWithoutWhere { job, .. }) = app.confirm else {
+            panic!("the script must ask before deleting all rows");
+        };
+        assert_eq!(job.statements, ["SELECT 1", "DELETE FROM t"]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn reopening_a_browse_tab_does_not_resubmit_its_query() {
+        let ui = window();
+        let mut app = App::new(Settings::default(), ui.as_weak(), true);
+        fixtures::apply(&mut app, &ui, 2);
+        let tabs = app.tabs.len();
+        let result = app.tab().grid().unwrap().clone();
+        activate(&mut app, &ui, 0);
+        browse(&mut app, &ui, 0, 1, 0);
+        assert_eq!(app.tabs.len(), tabs);
+        assert!(Rc::ptr_eq(app.tab().grid().unwrap(), &result));
+        assert!(app.tab().last.is_none());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_stale_script_error_opens_the_executed_sql_instead_of_selecting_new_text() {
+        let ui = window();
+        let mut app = App::new(Settings::default(), ui.as_weak(), true);
+        fixtures::apply(&mut app, &ui, 2);
+        activate(&mut app, &ui, 0);
+        assert!(ui.get_can_go_to_error());
+        inspect_result_sql(&mut app, &ui, true);
+        assert!(app.tab().editor.buf.selection().is_some());
+        app.tab().editor.load("SELECT 99");
+        refresh_editor(&mut app, &ui);
+        assert!(!ui.get_can_go_to_error());
+        inspect_result_sql(&mut app, &ui, true);
+        assert!(ui.get_sql_preview_open());
+        assert!(ui.get_sql_preview_text().contains("JOIN orders"));
     }
 
     /// One connection `a` whose sidebar node (run 2) is waiting, and its tab in the database `shop`.
@@ -2390,13 +2696,5 @@ mod tests {
         let run = app.test_run;
         handle_event(&mut app, &ui, Event::Tested { run, result: Ok(()) });
         assert!(!ui.get_c_test_message().is_empty());
-    }
-
-    #[test]
-    fn long_tab_names_keep_the_end() {
-        assert_eq!(shorten("users"), "users");
-        let s = shorten("a_very_long_table_name_with_suffix_x");
-        assert_eq!(s.chars().count(), TAB_CHARS - 6 + 1 + 5);
-        assert!(s.ends_with("ix_x") || s.ends_with("fix_x") || s.ends_with("_x"));
     }
 }

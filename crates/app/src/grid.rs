@@ -4,6 +4,7 @@
 use std::{
     cell::{Cell as Cell32, RefCell},
     collections::{BTreeMap, BTreeSet},
+    rc::Rc,
     sync::atomic::{AtomicI32, Ordering},
 };
 
@@ -30,27 +31,38 @@ pub struct RowsData {
     pub kind: Kind,
     /// More rows existed than were read.
     pub truncated: bool,
-    widths: Vec<f32>,
-    right: Vec<bool>,
+    columns_model: Rc<VecModel<GridColumn>>,
 }
 
 impl RowsData {
     pub fn new(set: RowSet, table: Option<TableRef>, kind: Kind) -> Self {
         let sample = &set.rows[..set.rows.len().min(SAMPLE)];
-        let mut widths = Vec::new();
-        let mut right = Vec::new();
+        let mut x = GUTTER;
+        let mut columns = Vec::new();
         for (c, name) in set.columns.iter().enumerate() {
-            let longest = sample
+            let mut lengths: Vec<_> = sample
                 .iter()
                 .filter_map(|r| r[c].as_deref())
-                .map(|v| v.chars().take(60).count())
-                .chain([name.chars().count()])
-                .max()
+                .map(|v| v.chars().take(SHOWN_CHARS).count())
+                .collect();
+            lengths.sort_unstable();
+            let typical = lengths
+                .get(lengths.len().saturating_sub(1) * 9 / 10)
+                .copied()
                 .unwrap_or(0);
-            widths.push((longest as f32 * 7.6 + 24.0).clamp(72.0, 380.0));
+            let width = column_width(typical.max(name.chars().count())).min(280.0);
             // A column is right-aligned when everything in it is a number, so digits line up.
             let mut values = sample.iter().filter_map(|r| r[c].as_deref()).peekable();
-            right.push(values.peek().is_some() && values.all(|v| v.parse::<f64>().is_ok()));
+            let numeric = values.peek().is_some() && values.all(|v| v.parse::<f64>().is_ok());
+            columns.push(GridColumn {
+                name: name.into(),
+                width,
+                right: numeric,
+                locked: table.as_ref().is_some_and(|t| t.is_locked(c)),
+                binary: set.binary.get(c).copied().unwrap_or(false),
+                x,
+            });
+            x += width;
         }
         Self {
             columns: set.columns,
@@ -58,35 +70,42 @@ impl RowsData {
             truncated: set.truncated,
             table,
             kind,
-            widths,
-            right,
+            columns_model: Rc::new(VecModel::from(columns)),
         }
     }
 
     pub fn grid_columns(&self) -> ModelRc<GridColumn> {
-        let mut x = GUTTER;
-        let cols: Vec<GridColumn> = self
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let col = GridColumn {
-                    name: name.into(),
-                    width: self.widths[i],
-                    right: self.right[i],
-                    locked: self.table.as_ref().is_some_and(|t| t.is_locked(i)),
-                    x,
-                };
-                x += self.widths[i];
-                col
-            })
-            .collect();
-        ModelRc::new(VecModel::from(cols))
+        self.columns_model.clone().into()
     }
 
     pub fn content_width(&self) -> f32 {
-        GUTTER + self.widths.iter().sum::<f32>()
+        self.columns_model
+            .row_data(self.columns.len().saturating_sub(1))
+            .map_or(GUTTER, |col| col.x + col.width)
     }
+
+    fn resize_column(&self, index: usize, width: f32) {
+        let Some(mut column) = self.columns_model.row_data(index) else {
+            return;
+        };
+        let width = width.clamp(56.0, 960.0);
+        let delta = width - column.width;
+        if delta == 0.0 {
+            return;
+        }
+        column.width = width;
+        self.columns_model.set_row_data(index, column);
+        for i in index + 1..self.columns.len() {
+            if let Some(mut column) = self.columns_model.row_data(i) {
+                column.x += delta;
+                self.columns_model.set_row_data(i, column);
+            }
+        }
+    }
+}
+
+fn column_width(chars: usize) -> f32 {
+    (chars as f32 * 7.6 + 24.0).clamp(72.0, 960.0)
 }
 
 /// What the person changed and has not applied. Nothing reaches the database until Apply.
@@ -136,6 +155,21 @@ impl GridModel {
         self.data.table.as_ref().is_some_and(|t| !t.pk.is_empty())
     }
 
+    pub fn resize_column(&self, index: usize, width: f32) {
+        self.data.resize_column(index, width);
+    }
+
+    pub fn fit_column(&self, index: usize) {
+        let Some(name) = self.data.columns.get(index) else {
+            return;
+        };
+        let longest = (0..self.row_count())
+            .filter_map(|row| self.cell(row, index).flatten())
+            .map(|value| value.chars().take(SHOWN_CHARS).count())
+            .fold(name.chars().count().max(4), usize::max);
+        self.resize_column(index, column_width(longest));
+    }
+
     /// Rows changed, added or deleted: what Apply would run.
     pub fn pending(&self) -> usize {
         let e = self.edits.borrow();
@@ -153,6 +187,18 @@ impl GridModel {
             Some(v) => Some(v.clone()),
             None => self.data.rows.get(row).and_then(|r| r.get(col)).cloned(),
         }
+    }
+
+    pub fn uses_default(&self, row: usize, col: usize) -> bool {
+        row.checked_sub(self.data.rows.len())
+            .and_then(|i| {
+                self.edits
+                    .borrow()
+                    .inserted
+                    .get(i)
+                    .map(|(_, filled)| !filled.contains(&col))
+            })
+            .unwrap_or(false)
     }
 
     pub fn set_cell(&self, row: usize, col: usize, value: Cell) {
@@ -218,6 +264,33 @@ impl GridModel {
         self.notify.reset();
     }
 
+    pub fn restore_row(&self, row: usize) {
+        let removed = self.edits.borrow_mut().deleted.remove(&row);
+        if removed {
+            self.notify.row_changed(row);
+        }
+    }
+
+    pub fn revert_cell(&self, row: usize, col: usize) {
+        if let Some(values) = self.data.rows.get(row) {
+            if let Some(original) = values.get(col) {
+                self.set_cell(row, col, original.clone());
+            }
+            return;
+        }
+        {
+            let mut edits = self.edits.borrow_mut();
+            let Some((values, filled)) = edits.inserted.get_mut(row - self.data.rows.len()) else {
+                return;
+            };
+            if !filled.remove(&col) {
+                return;
+            }
+            values[col] = None;
+        }
+        self.notify.row_changed(row);
+    }
+
     pub fn is_deleted(&self, row: usize) -> bool {
         self.edits.borrow().deleted.contains(&row)
     }
@@ -275,10 +348,14 @@ impl Model for GridModel {
             return None;
         }
         let (marker, changed) = self.marker_and_changes(row);
+        let e = self.edits.borrow();
+        let inserted = row.checked_sub(self.data.rows.len()).and_then(|i| e.inserted.get(i));
         let cells: Vec<GridCell> = (0..self.data.columns.len())
             .map(|c| {
                 let v = self.cell(row, c).flatten();
                 GridCell {
+                    use_default: inserted.is_some_and(|(_, filled)| !filled.contains(&c)),
+                    can_revert: changed.contains(&c) || inserted.is_some_and(|(_, filled)| filled.contains(&c)),
                     null: v.is_none(),
                     // One line per cell: a line break or tab would draw outside the row. Such a value is edited in the
                     // big editor (see `on_edit_start`), which gets the real text, so this is for display only.
@@ -341,7 +418,8 @@ mod tests {
     #[test]
     fn numbers_align_right_and_text_left() {
         let m = model(true);
-        assert_eq!(m.data.right, [true, false, false]);
+        let right: Vec<_> = m.data.grid_columns().iter().map(|column| column.right).collect();
+        assert_eq!(right, [true, false, false]);
     }
 
     #[test]
@@ -369,6 +447,10 @@ mod tests {
         let m = model(true);
         let at = m.add_row();
         assert_eq!((at, m.row_count(), m.row_data(at).unwrap().marker), (2, 3, 1));
+        assert!(m.row_data(at).unwrap().cells.row_data(1).unwrap().use_default);
+        m.set_cell(at, 1, None);
+        let cell = m.row_data(at).unwrap().cells.row_data(1).unwrap();
+        assert!(cell.null && !cell.use_default);
         m.delete_row(1);
         assert_eq!(m.row_data(1).unwrap().marker, 2);
         assert_eq!(m.pending(), 2);
@@ -388,6 +470,15 @@ mod tests {
         let edits = m.edit_list();
         assert_eq!(edits.len(), 1);
         assert!(matches!(edits[0], RowEdit::Delete { .. }));
+        m.restore_row(0);
+        assert!(matches!(m.edit_list()[0], RowEdit::Update { .. }));
+        m.revert_cell(0, 1);
+        assert!(m.edit_list().is_empty());
+        let row = m.add_row();
+        m.set_cell(row, 1, None);
+        assert!(!m.uses_default(row, 1));
+        m.revert_cell(row, 1);
+        assert!(m.uses_default(row, 1));
     }
 
     #[test]
@@ -403,6 +494,15 @@ mod tests {
         assert_eq!(b.x, a.x + a.width);
         assert_eq!(c.x, b.x + b.width);
         assert_eq!(c.x + c.width, m.data.content_width());
+        m.resize_column(1, b.width + 40.0);
+        assert_eq!(cols.row_data(2).unwrap().x, c.x + 40.0);
+        assert_eq!(m.data.content_width(), c.x + c.width + 40.0);
+
+        m.set_cell(0, 1, Some("x".repeat(80)));
+        m.fit_column(1);
+        let fitted = cols.row_data(1).unwrap();
+        assert_eq!(fitted.width, column_width(80));
+        assert_eq!(cols.row_data(2).unwrap().x, fitted.x + fitted.width);
     }
 
     #[test]

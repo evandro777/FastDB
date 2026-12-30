@@ -775,11 +775,16 @@ pub fn single_table(sql: &str, mysql: bool) -> Option<Source> {
 /// The statement the caret (a byte offset) is in. Between two statements it takes the one that ended on the caret's
 /// line, else the next one; after the last one, the last one.
 pub fn at(sql: &str, caret: usize, backslash_escapes: bool) -> Option<Range<usize>> {
-    let all = split(sql, backslash_escapes);
+    at_in(sql, caret, &split(sql, backslash_escapes))
+}
+
+/// Like `at`, using the ranges already parsed for this text and dialect.
+pub fn at_in(sql: &str, caret: usize, all: &[Range<usize>]) -> Option<Range<usize>> {
     // `end + 1` so a caret right after the `;` still belongs to the statement it closes.
-    let Some(mut i) = all.iter().position(|r| caret <= r.end + 1) else {
+    let mut i = all.partition_point(|r| caret > r.end + 1);
+    if i == all.len() {
         return all.last().cloned();
-    };
+    }
     // Spaces or a comment after a `;` are still that line: running the next line's statement from there can delete.
     if i > 0 && caret < all[i].start && !sql[all[i - 1].end..caret].contains('\n') {
         i -= 1;
