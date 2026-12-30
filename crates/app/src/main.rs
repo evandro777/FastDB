@@ -280,12 +280,7 @@ impl App {
                 app.add_tab(conn, t.db, &t.text, t.title);
             }
         }
-        if app.tabs.is_empty() {
-            app.add_tab(app.side.clone(), String::new(), "", None);
-        } else {
-            app.active = app.tabs.len() - 1;
-            app.side = app.tabs[app.active].conn.clone();
-        }
+        app.sync_tabs();
         app
     }
 
@@ -299,8 +294,9 @@ impl App {
         changed
     }
 
-    /// Saves the settings with the tabs as they are now.
+    /// Saves the settings with the current connection and tabs.
     fn save_settings(&mut self) {
+        self.settings.last_connection = self.side.clone().unwrap_or_default();
         self.settings.tabs = self.saved_tabs();
         if !self.fixture {
             self.settings.save();
@@ -2161,6 +2157,24 @@ mod tests {
         });
         let app = App::new(settings, Default::default(), false);
         assert_eq!((app.tabs.len(), app.settings.tabs.len()), (1, 1));
+    }
+
+    #[test]
+    fn startup_shows_the_last_connection_even_if_another_connection_has_the_last_saved_tab() {
+        let settings = Settings {
+            connections: vec![conn("a"), conn("b")],
+            last_connection: "b".into(),
+            tabs: vec![SavedTab {
+                conn: "a".into(),
+                text: "SELECT 1".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut app = App::new(settings, Default::default(), false);
+        assert_eq!(app.side.as_deref(), Some("b"));
+        assert_eq!(app.tab().conn.as_deref(), Some("b"));
+        assert_eq!(app.saved_tabs(), app.settings.tabs);
     }
 
     #[test]

@@ -218,9 +218,8 @@ pub(super) fn show_connection(app: &mut App, ui: &Main, id: Option<String>) {
     remember_scroll(app, ui);
     app.selected = None;
     app.side = id.clone();
+    app.save_settings();
     if let Some(id) = &id {
-        app.settings.last_connection.clone_from(id);
-        app.save_settings();
         ensure_databases(app, ui, id);
     }
     app.sync_tabs();
