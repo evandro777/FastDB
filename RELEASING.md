@@ -6,8 +6,9 @@ Releases are Git tags. CI builds the AppImage (+ `.zsync`) and the Flatpak, publ
     - [Cargo.toml](./Cargo.toml) → `version`
     - [io.github.evandro777.FastDB.metainfo.xml](./packaging/io.github.evandro777.FastDB.metainfo.xml) → add a `<release version="0.1.0" date="YYYY-MM-DD">` entry with notes
       (newest first). `flatpak.yml` fails the tag without it.
-2. Run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo audit`
-    - It will update `Cargo.lock` follows the new version (CI uses `--locked` and fails on a stale lock). Commit both.
+2. Run `cargo check` to refresh the workspace versions in `Cargo.lock`. If a local `.cargo/config.toml` patches FastCodeEdit, run the release checks with that patch disabled so the lockfile keeps the tagged Git dependencies used by CI.
+    - Run `cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked && cargo audit`.
+    - Commit `Cargo.toml` and `Cargo.lock` together. CI uses `--locked` and fails on a stale lockfile.
 3. Stage the files, commit and push, and Merge to `master` through a pull request, wait for CI.
 4. Tag and push (the tag must equal the version, or `appimage.yml` and `flatpak.yml` fail):
 

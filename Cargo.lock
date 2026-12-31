@@ -1201,7 +1201,7 @@ dependencies = [
 
 [[package]]
 name = "fastdb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "code-edit-slint",
  "fastdb-core",
@@ -1213,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "fastdb-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "code-edit",
  "futures-lite",

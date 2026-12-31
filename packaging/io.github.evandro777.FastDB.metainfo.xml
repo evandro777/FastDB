@@ -41,6 +41,17 @@
     <launchable type="desktop-id">io.github.evandro777.FastDB.desktop</launchable>
     <content_rating type="oars-1.1"/>
     <releases>
+        <release version="0.2.0" date="2026-12-31">
+            <description>
+                <ul>
+                    <li>Reopen closed query tabs, return to the last connection, and jump to failed statements.</li>
+                    <li>Use multiple carets in the SQL editor, toggle line comments, and see which statement Run will execute.</li>
+                    <li>Inspect full cell values, revert individual edits, and restore rows marked for deletion.</li>
+                    <li>Detect rows changed by another session before applying edits and preserve staged changes when a conflict rolls back the batch.</li>
+                    <li>Keep saved passwords scoped to the original server and account, and preserve an existing CSV file if export fails.</li>
+                </ul>
+            </description>
+        </release>
         <release version="0.1.0" date="2026-11-29">
             <description>
                 <p>First release.</p>
